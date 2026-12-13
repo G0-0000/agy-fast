@@ -16,6 +16,12 @@ import {
   withNonInteractiveGitEnv,
   type ExecResult,
 } from "../utils/exec-utils.js";
+import {
+  acquireFffFinder,
+  isFffDisabledForOneShotCli,
+  type FffResult,
+  type FffSearchResult,
+} from "../utils/fff-search.js";
 import { rankFuzzyPaths } from "../utils/fuzzy-match.js";
 import {
   DEFAULT_IGNORE_DIRS,
@@ -702,6 +708,40 @@ interface FileMatches {
   lines: SearchLine[];
   count?: number;
   encoding?: TextFileEncoding;
+}
+
+/**
+ * Keeps matched lines in line order up to `budget`, plus the context lines that
+ * belong to kept matches (`contextLines` before/after each kept line).
+ */
+function selectKeptFileLines(
+  sortedLines: SearchLine[],
+  budget: number,
+  contextLines: number,
+): { lines: SearchLine[]; kept: number; truncated: boolean } {
+  const lines: SearchLine[] = [];
+  let kept = 0;
+  let truncated = false;
+  let lastKeptMatchLine = -1;
+  for (const line of sortedLines) {
+    if (line.isMatch) {
+      if (kept === budget) {
+        truncated = true;
+        if (lastKeptMatchLine !== -1 && line.lineNumber <= lastKeptMatchLine + contextLines) {
+          lines.push({ lineNumber: line.lineNumber, text: line.text, isMatch: false });
+        }
+        continue;
+      }
+      kept += 1;
+      lastKeptMatchLine = line.lineNumber;
+      lines.push(line);
+    } else if (kept < budget || line.lineNumber <= lastKeptMatchLine + contextLines) {
+      // Before the budget is spent, a context line belongs to a kept match;
+      // afterwards only the after-context of the last kept match remains.
+      lines.push(line);
+    }
+  }
+  return { lines, kept, truncated };
 }
 
 function formatMatchedFileHeader(
@@ -1549,42 +1589,20 @@ async function runTextOrRegexWithRg(
       break;
     }
     const fileCap = query.multiline ? maxResults : Math.min(count, perFileCap);
-    const budget = Math.min(fileCap, maxResults - totalMatches);
+    const fileBudget = Math.min(fileCap, maxResults - totalMatches);
     const sorted = [...(byFile.get(relFile)?.values() ?? [])].sort(
       (a, b) => a.lineNumber - b.lineNumber,
     );
-    const lines: SearchLine[] = [];
-    let kept = 0;
-    let lastKeptMatchLine = -1;
-    for (const line of sorted) {
-      if (line.isMatch) {
-        if (kept === budget) {
-          truncated = true;
-          if (
-            lastKeptMatchLine !== -1 &&
-            line.lineNumber <= lastKeptMatchLine + contextLines
-          ) {
-            lines.push({ lineNumber: line.lineNumber, text: line.text, isMatch: false });
-          }
-          continue;
-        }
-        kept += 1;
-        lastKeptMatchLine = line.lineNumber;
-        lines.push(line);
-      } else if (kept < budget || line.lineNumber <= lastKeptMatchLine + contextLines) {
-        // Before the budget is spent, a context line belongs to a kept match;
-        // afterwards only the after-context of the last kept match remains.
-        lines.push(line);
-      }
-    }
-    if (kept === 0) continue;
+    const keptLines = selectKeptFileLines(sorted, fileBudget, contextLines);
+    if (keptLines.truncated) truncated = true;
+    if (keptLines.kept === 0) continue;
     const encoding = fileEncodings.get(relFile);
     files.push({
       file: relFile,
-      lines,
+      lines: keptLines.lines,
       ...(encoding === "gb18030" ? { encoding } : {}),
     });
-    totalMatches += kept;
+    totalMatches += keptLines.kept;
   }
 
   return {
@@ -3241,12 +3259,513 @@ function wrapCustomFitWithPermNote(
   };
 }
 
+const FFF_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const FFF_GREP_PAGE_SIZE = 1000;
+const FFF_GREP_MAX_PAGES = 200;
+const FFF_GLOB_PAGE_SIZE = 500;
+const FFF_GLOB_MAX_PAGES = 40;
+const FFF_SCAN_WAIT_TIMEOUT_MS = 15_000;
+
+type FffQueryOutcome<T> = { ok: true; value: T } | { ok: false; reason: string };
+
+function fffErrorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** First path segment that fff's index is not guaranteed to contain (dotfile or default-ignored dir). */
+function findFffExcludedSegment(relPosix: string): string | null {
+  for (const segment of relPosix.split("/")) {
+    if (!segment || segment === "." || segment === "..") continue;
+    if (segment.startsWith(".") || DEFAULT_IGNORE_DIRS.has(segment)) return segment;
+  }
+  return null;
+}
+
+/** Mirrors the rg/Node candidate filter for paths below an fff index root. */
+function isFffExcludedRelPath(relPosix: string): boolean {
+  const segments = relPosix.split("/");
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i]!;
+    if (!segment || segment === "." || segment === "..") continue;
+    if (segment.startsWith(".")) return true;
+    if (i < segments.length - 1 && DEFAULT_IGNORE_DIRS.has(segment)) return true;
+  }
+  return false;
+}
+
+function fffNoiseBasenameExcluded(basename: string): boolean {
+  return isNoiseExcludedBasename(basename, {
+    excludeLockfiles: true,
+    excludeMinified: true,
+    excludeSourcemaps: true,
+  });
+}
+
+function byteOffsetToCharIndex(text: string, byteOffset: number): number {
+  if (byteOffset <= 0) return 0;
+  const buf = Buffer.from(text, "utf8");
+  return buf.subarray(0, Math.min(byteOffset, buf.length)).toString("utf8").length;
+}
+
+// fff returns decoded line text; GB18030 (and other legacy encodings) would lose
+// the `[encoding: gb18030 (read-only)]` marker and mojibake the line. Validate the
+// whole file (never a head slice, which would miss legacy bytes past the first
+// 8 KiB) and re-run the query on the auto engine whenever a displayed file is not
+// valid UTF-8; fff's 2 MiB maxFileSize bound keeps each read small.
+async function detectFffEncodingMismatch(
+  files: FileMatches[],
+  displayToAbs: Map<string, string>,
+): Promise<string | null> {
+  for (const fm of files) {
+    const abs = displayToAbs.get(fm.file);
+    if (!abs) return `could not verify the encoding of ${fm.file}`;
+    try {
+      const stat = await fs.stat(abs);
+      if (stat.size > FFF_MAX_FILE_BYTES) {
+        return `${fm.file} is larger than the ${FFF_MAX_FILE_BYTES}-byte fff index limit`;
+      }
+      const buf = await fs.readFile(abs);
+      if (isLikelyBinary(buf)) return `${fm.file} is a binary file`;
+      if (!isUtf8(buf)) return `${fm.file} is not valid UTF-8`;
+    } catch {
+      return `could not read ${fm.file} to verify its encoding`;
+    }
+  }
+  return null;
+}
+
+function fffScanWaitMs(budget: QueryBudgetContext): number {
+  return Math.max(1, Math.min(FFF_SCAN_WAIT_TIMEOUT_MS, getRemainingMs(budget.callDeadline)));
+}
+
+/**
+ * Conservative gate: fff may only run a text/regex query when the produced
+ * `FileMatches` contract would be byte-identical to the auto engine's.
+ */
+function getFffContentFallbackReason(
+  query: SearchQuery,
+  searchRoot: string,
+  baseCwd: string,
+  isFileTarget: boolean,
+  useRg: boolean,
+): string | null {
+  if (query.multiline) return "multiline queries need the line-oriented auto engine";
+  if (!query.pattern.trim()) return "blank patterns need the auto engine";
+  if (query.outputMode === "count") return 'outputMode "count" is not exposed by the fff index';
+  if (query.caseSensitive === false) {
+    return "case-insensitive queries are not exposed by the fff index";
+  }
+  if (shouldIncludeHidden(searchRoot, baseCwd, query.glob)) {
+    return "hidden paths are not searched by the fff index";
+  }
+  const excludedRoot = findFffExcludedSegment(toPosixPath(path.relative(baseCwd, searchRoot)));
+  if (excludedRoot) return `path segment '${excludedRoot}' is not indexed by fff`;
+  if (!useRg && /[^\x00-\x7F]/.test(query.pattern)) {
+    return "non-ASCII patterns need the Node decoder when ripgrep is unavailable";
+  }
+  if (isFileTarget) {
+    if (fffNoiseBasenameExcluded(path.basename(searchRoot))) {
+      return "explicitly targeted noise files are not indexed by fff";
+    }
+    return null;
+  }
+  const positiveGlob = query.glob && !query.glob.startsWith("!") ? query.glob : null;
+  if (positiveGlob) {
+    // The auto content engine un-ignores a default-ignored directory when the
+    // glob targets it; the fff index never contains those paths.
+    for (const dir of DEFAULT_IGNORE_DIRS) {
+      if (globTargetsDir(positiveGlob, dir)) {
+        return `glob '${positiveGlob}' targets the '${dir}' directory, which fff does not index`;
+      }
+    }
+  }
+  const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, resolveFileTypeGlobs(query.fileType));
+  if (!noiseFlags.excludeLockfiles || !noiseFlags.excludeMinified || !noiseFlags.excludeSourcemaps) {
+    return "explicitly targeted noise files are not indexed by fff";
+  }
+  return null;
+}
+
+async function runTextOrRegexWithFff(
+  query: SearchQuery,
+  searchRoot: string,
+  baseCwd: string,
+  isFileTarget: boolean,
+  useRg: boolean,
+  budget: QueryBudgetContext,
+): Promise<
+  FffQueryOutcome<{
+    files: FileMatches[];
+    totalMatches: number;
+    truncated: boolean;
+    budgetExceeded?: boolean;
+    permissionDenied?: boolean;
+  }>
+> {
+  const fallbackReason = getFffContentFallbackReason(query, searchRoot, baseCwd, isFileTarget, useRg);
+  if (fallbackReason) return { ok: false, reason: fallbackReason };
+
+  const fffRoot = isFileTarget ? path.dirname(searchRoot) : searchRoot;
+  const acquired = await acquireFffFinder(fffRoot, fffScanWaitMs(budget));
+  if (!acquired.ok) return { ok: false, reason: acquired.error };
+  const finder = acquired.finder;
+
+  const maxResults = clampInt(query.maxResults, 1, 200, 40);
+  const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
+  const summary = query.outputMode === "files_with_matches";
+  const typeGlobs = resolveFileTypeGlobs(query.fileType);
+  const matchesType = fileTypeMatcher(query.fileType);
+  const globNegated = Boolean(query.glob && query.glob.startsWith("!"));
+  const rawGlob = query.glob ? (globNegated ? query.glob.slice(1) : query.glob) : null;
+  const globRegex = rawGlob ? globToRegExp(rawGlob) : null;
+  const positiveGlob = rawGlob && !globNegated ? rawGlob : null;
+  const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
+  const rootRel = toPosixPath(path.relative(baseCwd, fffRoot));
+  const useFastPrefix = rootRel === "" || (!rootRel.startsWith("..") && !path.isAbsolute(rootRel));
+  const toDisplayFile = (relPosix: string): string =>
+    useFastPrefix
+      ? rootRel
+        ? `${rootRel}/${relPosix}`
+        : relPosix
+      : relativeFile(baseCwd, path.join(fffRoot, relPosix));
+  const singleFileRel = isFileTarget ? toPosixPath(path.basename(searchRoot)) : null;
+  const passesFilters = (relPosix: string): boolean => {
+    const display = toDisplayFile(relPosix);
+    if (!matchesType(display)) return false;
+    if (!isFileTarget) {
+      if (isFffExcludedRelPath(relPosix)) return false;
+      if (isNoiseExcludedBasename(relPosix.split("/").pop() ?? relPosix, noiseFlags)) return false;
+    }
+    if (!globRegex) return true;
+    let matched = globRegex.test(display);
+    if (!matched && !rawGlob!.includes("/")) {
+      matched = globRegex.test(display.split("/").pop() ?? display);
+    }
+    return globNegated ? !matched : matched;
+  };
+
+  const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
+  const matchCapPerFile = summary ? 1 : perFileCap + 1;
+  const byFile = new Map<string, Map<number, SearchLine>>();
+  const displayToAbs = new Map<string, string>();
+  let pages = 0;
+  let paginationTruncated = false;
+  let budgetExceeded = !acquired.scanCompleted;
+  let cursor: unknown;
+  try {
+    for (;;) {
+      if (Date.now() >= budget.callDeadline) {
+        paginationTruncated = true;
+        budgetExceeded = true;
+        break;
+      }
+      const page = finder.grep(query.pattern, {
+        mode: query.type === "text" ? "plain" : "regex",
+        smartCase: false,
+        maxFileSize: FFF_MAX_FILE_BYTES,
+        maxMatchesPerFile: matchCapPerFile,
+        pageSize: FFF_GREP_PAGE_SIZE,
+        timeBudgetMs: Math.max(250, getRemainingMs(budget.callDeadline)),
+        // Without this the native grep scans every candidate file on a zero-match
+        // query and cannot be interrupted, unlike the rg exec timeout and the Node
+        // walk timeout; the page loop then continues until the call deadline.
+        enforceTimeBudget: true,
+        ...(cursor !== undefined ? { cursor } : {}),
+        ...(summary || contextLines === 0
+          ? {}
+          : { beforeContext: contextLines, afterContext: contextLines }),
+      });
+      if (!page.ok) return { ok: false, reason: `fff grep failed: ${page.error}` };
+      if (page.value.regexFallbackError && query.type === "regex") {
+        return {
+          ok: false,
+          reason: `fff regex engine rejected the pattern (${page.value.regexFallbackError})`,
+        };
+      }
+      for (const item of page.value.items) {
+        // The SDK's per-item isBinary flag is unreliable (0.11.0 layout drift) and
+        // dropped real ASCII matches; actual file bytes are validated below.
+        const rel = toPosixPath(item.relativePath);
+        if (singleFileRel !== null && rel !== singleFileRel) continue;
+        if (!passesFilters(rel)) continue;
+        const display = toDisplayFile(rel);
+        displayToAbs.set(display, path.resolve(fffRoot, rel));
+        let lineMap = byFile.get(display);
+        if (!lineMap) {
+          lineMap = new Map<number, SearchLine>();
+          byFile.set(display, lineMap);
+        }
+        const lineNumber = item.lineNumber;
+        if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
+        const lineText = String(item.lineContent ?? "").replace(/\r?\n$/, "");
+        const existing = lineMap.get(lineNumber);
+        if (!existing?.isMatch) {
+          const range = item.matchRanges?.[0];
+          const matchStart = range ? byteOffsetToCharIndex(lineText, range[0]) : undefined;
+          const matchEnd = range
+            ? Math.max(matchStart ?? 0, byteOffsetToCharIndex(lineText, range[1]))
+            : undefined;
+          lineMap.set(lineNumber, {
+            lineNumber,
+            text: lineText,
+            isMatch: true,
+            ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
+          });
+        }
+        const before = item.contextBefore ?? [];
+        for (let i = 0; i < before.length; i++) {
+          const ln = lineNumber - before.length + i;
+          if (ln >= 1 && !lineMap.has(ln)) {
+            lineMap.set(ln, {
+              lineNumber: ln,
+              text: String(before[i] ?? "").replace(/\r?\n$/, ""),
+              isMatch: false,
+            });
+          }
+        }
+        const after = item.contextAfter ?? [];
+        for (let i = 0; i < after.length; i++) {
+          const ln = lineNumber + 1 + i;
+          if (!lineMap.has(ln)) {
+            lineMap.set(ln, {
+              lineNumber: ln,
+              text: String(after[i] ?? "").replace(/\r?\n$/, ""),
+              isMatch: false,
+            });
+          }
+        }
+      }
+      pages += 1;
+      const next = page.value.nextCursor;
+      if (next === null || next === undefined) break;
+      if (pages >= FFF_GREP_MAX_PAGES) {
+        paginationTruncated = true;
+        break;
+      }
+      cursor = next;
+    }
+  } catch (err) {
+    return { ok: false, reason: `fff grep failed: ${fffErrorMessage(err)}` };
+  }
+
+  const files: FileMatches[] = [];
+  let totalMatches = 0;
+  let truncated = paginationTruncated;
+  const byPath = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
+
+  if (summary) {
+    for (const display of [...byFile.keys()].sort(byPath)) {
+      if (files.length === maxResults) {
+        truncated = true;
+        break;
+      }
+      files.push({ file: display, lines: [], count: byFile.get(display)!.size });
+    }
+    const encodingIssue = await detectFffEncodingMismatch(files, displayToAbs);
+    if (encodingIssue) return { ok: false, reason: encodingIssue };
+    return {
+      ok: true,
+      value: {
+        files,
+        totalMatches: 0,
+        truncated: truncated || budgetExceeded,
+        ...(budgetExceeded ? { budgetExceeded: true } : {}),
+      },
+    };
+  }
+
+  const orderedFiles = [...byFile.entries()]
+    .map(([file, lines]) => ({ file, count: lines.size }))
+    .sort((a, b) => byPath(a.file, b.file));
+  for (const { file, count } of orderedFiles) {
+    if (totalMatches >= maxResults) {
+      truncated = true;
+      break;
+    }
+    const lineMap = byFile.get(file)!;
+    const fileCap = isFileTarget ? maxResults : Math.min(count, perFileCap);
+    const fileBudget = Math.min(fileCap, maxResults - totalMatches);
+    const sortedLines = [...lineMap.values()].sort((a, b) => a.lineNumber - b.lineNumber);
+    const keptLines = selectKeptFileLines(sortedLines, fileBudget, contextLines);
+    if (keptLines.truncated) truncated = true;
+    if (keptLines.kept === 0) continue;
+    files.push({ file, lines: keptLines.lines });
+    totalMatches += keptLines.kept;
+  }
+  const encodingIssue = await detectFffEncodingMismatch(files, displayToAbs);
+  if (encodingIssue) return { ok: false, reason: encodingIssue };
+  return {
+    ok: true,
+    value: {
+      files,
+      totalMatches,
+      truncated: truncated || budgetExceeded,
+      ...(budgetExceeded ? { budgetExceeded: true } : {}),
+    },
+  };
+}
+
+async function runGlobQueryWithFff(
+  query: SearchQuery,
+  searchRoot: string,
+  baseCwd: string,
+  isFileTarget: boolean,
+  budget: QueryBudgetContext,
+): Promise<FffQueryOutcome<string>> {
+  if (query.sortBy === "mtime") {
+    return { ok: false, reason: 'sortBy "mtime" requires the auto file walk' };
+  }
+  const pattern = query.pattern.trim() || "**/*";
+  if (buildGlobFallbackPlan(pattern)) {
+    return { ok: false, reason: `non-standard glob '${pattern}' is handled by the auto engine` };
+  }
+  let globMatcher: RegExp;
+  try {
+    globMatcher = globToRegExp(pattern);
+  } catch {
+    return { ok: false, reason: `glob '${pattern}' is validated by the auto engine` };
+  }
+  // Mirror globToRegExp's normalization so fff sees the same pattern the auto matcher uses.
+  const normalizedPattern = pattern
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\*{3,}/g, "**")
+    .replace(/(?:\*\*\/)+/g, "**/");
+  if (isFileTarget) {
+    return { ok: false, reason: "single-file glob targets use the auto engine" };
+  }
+  if (shouldIncludeHidden(searchRoot, baseCwd, pattern)) {
+    return { ok: false, reason: "hidden paths are not searched by the fff index" };
+  }
+  const excludedRoot = findFffExcludedSegment(toPosixPath(path.relative(baseCwd, searchRoot)));
+  if (excludedRoot) return { ok: false, reason: `path segment '${excludedRoot}' is not indexed by fff` };
+
+  const maxResults = clampInt(query.maxResults, 1, 300, 80);
+  const acquired = await acquireFffFinder(searchRoot, fffScanWaitMs(budget));
+  if (!acquired.ok) return { ok: false, reason: acquired.error };
+  const finder = acquired.finder;
+  const matchesType = fileTypeMatcher(query.fileType);
+  // `globMatcher` is the auto engine's own matcher: every fff hit must also pass
+  // it, so a glob-semantics difference can never surface a file the auto engine
+  // rejects.
+  const matchBasename = !pattern.includes("/");
+  // fff applies npm-glob semantics; the auto engine also matches slash-less
+  // patterns against basenames at any depth, so expand them to `**/<pattern>`.
+  const fffPattern = normalizedPattern.includes("/") ? normalizedPattern : `**/${normalizedPattern}`;
+  const scanLimit = Math.max(maxResults + 1, 2000);
+  const files: string[] = [];
+  let truncated = false;
+  let budgetExceeded = !acquired.scanCompleted;
+  let rawSeen = 0;
+  let totalMatched = Number.POSITIVE_INFINITY;
+  try {
+    for (let pageIndex = 0; pageIndex < FFF_GLOB_MAX_PAGES; pageIndex++) {
+      if (Date.now() >= budget.callDeadline) {
+        truncated = true;
+        budgetExceeded = true;
+        break;
+      }
+      const page = finder.glob(fffPattern, { pageIndex, pageSize: FFF_GLOB_PAGE_SIZE });
+      if (!page.ok) return { ok: false, reason: `fff glob failed: ${page.error}` };
+      totalMatched = page.value.totalMatched;
+      for (const item of page.value.items) {
+        const rel = toPosixPath(item.relativePath);
+        if (isFffExcludedRelPath(rel) || !matchesType(rel)) continue;
+        const base = rel.split("/").pop() ?? rel;
+        if (!globMatcher.test(rel) && !(matchBasename && globMatcher.test(base))) continue;
+        files.push(rel);
+        if (files.length >= scanLimit) {
+          truncated = true;
+          break;
+        }
+      }
+      if (truncated) break;
+      rawSeen += page.value.items.length;
+      if (page.value.items.length < FFF_GLOB_PAGE_SIZE) break;
+      if (rawSeen >= totalMatched) break;
+    }
+  } catch (err) {
+    return { ok: false, reason: `fff glob failed: ${fffErrorMessage(err)}` };
+  }
+  if (files.length === 0) {
+    return {
+      ok: true,
+      value: budgetExceeded
+        ? "(no files matched before scan budget reached — narrow 'path' or 'glob')"
+        : "(no files matched)",
+    };
+  }
+  return {
+    ok: true,
+    value: await formatGlobWalkResult(
+      { files, truncated, timedOut: budgetExceeded, dirsTruncated: false },
+      searchRoot,
+      baseCwd,
+      maxResults,
+      query.sortBy,
+    ),
+  };
+}
+
+async function runFuzzyQueryWithFff(
+  query: SearchQuery,
+  searchRoot: string,
+  baseCwd: string,
+  isFileTarget: boolean,
+  budget: QueryBudgetContext,
+): Promise<FffQueryOutcome<string>> {
+  const pattern = query.pattern.trim();
+  if (!pattern) return { ok: false, reason: "blank fuzzy patterns are handled by the auto engine" };
+  if (isFileTarget) return { ok: false, reason: "single-file fuzzy targets use the auto engine" };
+  if (query.glob) return { ok: false, reason: "glob-filtered fuzzy queries use the auto engine" };
+  // fileSearch returns one page of ranked paths, so type filtering after the page
+  // under-fills against auto's filter-then-rank order; stay on the auto engine.
+  if (query.fileType) return { ok: false, reason: "fileType-filtered fuzzy queries use the auto engine" };
+  if (shouldIncludeHidden(searchRoot, baseCwd, pattern)) {
+    return { ok: false, reason: "hidden paths are not searched by the fff index" };
+  }
+  const excludedRoot = findFffExcludedSegment(toPosixPath(path.relative(baseCwd, searchRoot)));
+  if (excludedRoot) return { ok: false, reason: `path segment '${excludedRoot}' is not indexed by fff` };
+
+  const maxResults = clampInt(query.maxResults, 1, 200, 30);
+  const acquired = await acquireFffFinder(searchRoot, fffScanWaitMs(budget));
+  if (!acquired.ok) return { ok: false, reason: acquired.error };
+  let result: FffResult<FffSearchResult>;
+  try {
+    result = acquired.finder.fileSearch(pattern.replace(/\\/g, "/"), { pageSize: maxResults });
+  } catch (err) {
+    return { ok: false, reason: `fff fileSearch failed: ${fffErrorMessage(err)}` };
+  }
+  if (!result.ok) return { ok: false, reason: `fff fileSearch failed: ${result.error}` };
+  const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
+  const prefix = rootRel && rootRel !== "." ? `${rootRel}/` : "";
+  const candidates = result.value.items
+    .map((item) => `${prefix}${toPosixPath(item.relativePath)}`)
+    .filter((rel) => !isFffExcludedRelPath(rel));
+  const shown = candidates.slice(0, maxResults);
+  if (shown.length === 0) {
+    return {
+      ok: true,
+      value: acquired.scanCompleted
+        ? "(no files matched)"
+        : "(no files matched before scan budget reached — narrow 'path')",
+    };
+  }
+  const budgetNote = acquired.scanCompleted ? "" : "; scan budget reached — narrow 'path'";
+  const truncated = result.value.totalMatched > shown.length || !acquired.scanCompleted;
+  const footer = truncated
+    ? `\n... [truncated; showing ${shown.length} files${budgetNote}]`
+    : "";
+  return { ok: true, value: shown.join("\n") + footer };
+}
+
 async function executeSingleQuery(
   rawQuery: SearchQuery,
   index: number,
   baseCwd: string,
   useRg: boolean,
   budget: QueryBudgetContext,
+  engine: "auto" | "fff",
 ): Promise<ExecutedQuerySection> {
   // Normalize null optional fields emitted by OpenAI strict-schema hosts (e.g. Codex / Pi)
   const rawRecord = rawQuery as unknown as Record<string, unknown>;
@@ -3270,6 +3789,9 @@ async function executeSingleQuery(
   const cwdStr = typeof query.cwd === "string" && query.cwd.trim() ? query.cwd.trim() : "";
   const effectivePath = pathStr || cwdStr || undefined;
   const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${effectivePath ? ` (in ${effectivePath})` : ""}`;
+  let fallbackNote: string | null = null;
+  const noteSuffix = (): string =>
+    fallbackNote ? `\n[note: fff fallback -> auto: ${fallbackNote}]` : "";
   try {
     if (!query.pattern || typeof query.pattern !== "string") {
       throw new QuerySchemaError(
@@ -3385,16 +3907,54 @@ async function executeSingleQuery(
     }
 
     if (query.type === "glob") {
+      if (engine === "fff") {
+        const fffGlob = await runGlobQueryWithFff(
+          query,
+          searchRoot,
+          baseCwd,
+          targetStat.isFile(),
+          budget,
+        );
+        if (fffGlob.ok) {
+          return { header, text: `${header}\n${fffGlob.value}` };
+        }
+        fallbackNote = fffGlob.reason;
+      }
       const out = await runGlobQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget);
-      return { header, text: `${header}\n${out}` };
+      return { header, text: `${header}\n${out}${noteSuffix()}` };
     }
 
     if (query.type === "fuzzy") {
+      if (engine === "fff") {
+        const fffFuzzy = await runFuzzyQueryWithFff(
+          query,
+          searchRoot,
+          baseCwd,
+          targetStat.isFile(),
+          budget,
+        );
+        if (fffFuzzy.ok) {
+          return { header, text: `${header}\n${fffFuzzy.value}` };
+        }
+        fallbackNote = fffFuzzy.reason;
+      }
       const out = await runFuzzyQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget);
-      return { header, text: `${header}\n${out}` };
+      return { header, text: `${header}\n${out}${noteSuffix()}` };
     }
 
-    const runContentSearch = async (q: SearchQuery, root: string) => {
+    const runContentSearch = async (q: SearchQuery, root: string, allowFff = true) => {
+      if (engine === "fff" && allowFff) {
+        const fffRes = await runTextOrRegexWithFff(
+          q,
+          root,
+          baseCwd,
+          targetStat.isFile(),
+          useRg,
+          budget,
+        );
+        if (fffRes.ok) return fffRes.value;
+        fallbackNote = fffRes.reason;
+      }
       if (useRg) {
         try {
           return await runTextOrRegexWithRg(q, root, baseCwd, budget);
@@ -3465,6 +4025,7 @@ async function executeSingleQuery(
           const res = await runContentSearch(
             { type: "text", pattern: needle, maxResults, contextLines: 0 },
             root,
+            false,
           );
           return res.files;
         },
@@ -3498,7 +4059,7 @@ async function executeSingleQuery(
         : query.enclosing && !summaryMode
           ? { ...query, contextLines: 0 }
           : query;
-      const res = await runContentSearch(execQuery, searchRoot);
+      const res = await runContentSearch(execQuery, searchRoot, !isSymbol);
       const budgetNote = res.budgetExceeded ? "; scan budget reached — narrow 'path' or 'glob'" : "";
       const permNote = res.permissionDenied ? PERMISSION_DENIED_WARNING : "";
       if (summaryMode) {
@@ -3511,7 +4072,7 @@ async function executeSingleQuery(
         const footer = res.truncated && res.files.length > 0
           ? `\n... [truncated; showing ${res.files.length} files${budgetNote}]`
           : "";
-        return { header, text: `${header}\n${body}${footer}${permNote}` };
+        return { header, text: `${header}\n${body}${footer}${permNote}${noteSuffix()}` };
       }
       if (query.enclosing) {
         const sec = await buildEnclosingSection({
@@ -3534,7 +4095,7 @@ async function executeSingleQuery(
         });
         return {
           header,
-          text: `${sec.text}${permNote}`,
+          text: `${sec.text}${permNote}${noteSuffix()}`,
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
         };
       }
@@ -3562,7 +4123,7 @@ async function executeSingleQuery(
             (res.budgetExceeded && res.files.length > 0
               ? "\n... [scan budget reached — narrow 'path' or 'glob']"
               : "");
-      const text = `${header}\n${formattedBody}${permNote}`;
+      const text = `${header}\n${formattedBody}${permNote}${noteSuffix()}`;
       return {
         header,
         text,
@@ -3594,15 +4155,15 @@ async function executeSingleQuery(
   }
 }
 
-export type SearchEngineMode = "auto" | "rg" | "node";
+export type SearchEngineMode = "auto" | "rg" | "node" | "fff";
 
 /**
- * Normalizes `AGY_FAST_SEARCH_ENGINE` (`auto` | `rg` | `node`).
+ * Normalizes `AGY_FAST_SEARCH_ENGINE` (`auto` | `rg` | `node` | `fff`).
  * Unset or unrecognized values fail open to `"auto"`.
  */
 export function parseSearchEngineMode(raw: string | undefined): SearchEngineMode {
   const norm = (raw ?? "").trim().toLowerCase();
-  if (norm === "node" || norm === "rg" || norm === "auto") {
+  if (norm === "node" || norm === "rg" || norm === "auto" || norm === "fff") {
     return norm;
   }
   return "auto";
@@ -3706,6 +4267,7 @@ export async function runBatchSearch(
       q.type === "related",
   );
   const engineMode = parseSearchEngineMode(process.env.AGY_FAST_SEARCH_ENGINE);
+  const useFff = engineMode === "fff" && !isFffDisabledForOneShotCli();
   const useRg =
     engineMode !== "node" &&
     needsTextSearch &&
@@ -3761,7 +4323,9 @@ export async function runBatchSearch(
   };
 
   const executed = await Promise.all(
-    queries.map((q, idx) => executeSingleQuery(q, idx, baseCwd, useRg, budget)),
+    queries.map((q, idx) =>
+      executeSingleQuery(q, idx, baseCwd, useRg, budget, useFff ? "fff" : "auto"),
+    ),
   );
 
   const separator = "\n\n";

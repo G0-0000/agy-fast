@@ -366,11 +366,45 @@ node dist/benchmark.mjs compare --before ./run-before/transcript.jsonl --after .
 | `AGY_FAST_HOST` | e.g. `cli@1.5.14`, `ide@2.7.0`, `desktop@2.34.0` | Overrides auto-detected Antigravity host surface & version |
 | `AGY_FAST_TOOLS` | Comma-separated tool names *(default: all 5)* | Exposes only the specified MCP tool subset (also `--tools <list>`; e.g. `batch_search,quick_outline,read_slices` for read-only mode) |
 | `AGY_FAST_SCHEMA_COMPAT` | `standard` *(default)* \| `minimal` | Strips numeric/array range keywords (`minimum`/`maximum`/`minItems`/`maxItems`) from `tools/list` for strict JSON Schema subset hosts (also `--schema-compat=minimal`; runtime validation stays unchanged) |
-| `AGY_FAST_SEARCH_ENGINE` | `auto` *(default)* \| `rg` \| `node` | Selects the `batch_search` content engine (`node` forces the pure-Node engine; `auto` and `rg` prefer `ripgrep` with automatic Node fallback when unavailable) |
+| `AGY_FAST_SEARCH_ENGINE` | `auto` *(default)* \| `rg` \| `node` \| `fff` | Selects the `batch_search` content engine (`node` forces the pure-Node engine; `auto` and `rg` prefer `ripgrep` with automatic Node fallback when unavailable; `fff` is the opt-in experimental [`@ff-labs/fff-node`](https://www.npmjs.com/package/@ff-labs/fff-node) engine — see [Experimental fff search engine](#experimental-fff-search-engine-agy_fast_search_enginefff)) |
+| `AGY_FAST_FFF_MODULE` | Module specifier or absolute path *(default: `@ff-labs/fff-node`)* | Overrides the dynamically imported fff SDK module (mainly for tests / vendored builds); load failures fall back to `auto` |
 
 **Applying updates:** Updated `rules/AGENTS.md` and `dist/session-start.mjs` take effect automatically on the next new session. In Antigravity Desktop 2.0 / IDE, reload or restart the window once to refresh the resident MCP server process.
 
 </details>
+
+### Experimental fff search engine (`AGY_FAST_SEARCH_ENGINE=fff`)
+
+`batch_search` can delegate `text` / `regex` / `glob` / `fuzzy` queries to the [`@ff-labs/fff-node`](https://www.npmjs.com/package/@ff-labs/fff-node) content index (native in-process grep, glob and fuzzy file search). The engine is opt-in and experimental, and **never a runtime dependency**: the SDK is imported dynamically on the first `fff`-eligible query, `@ff-labs/fff-node` stays external in the bundled `dist/mcp-server.mjs`, and nothing is downloaded automatically.
+
+**Install (opt-in):**
+
+```bash
+npm install --save-dev @ff-labs/fff-node     # inside the plugin directory (local node_modules)
+AGY_FAST_SEARCH_ENGINE=fff agy               # enable for one host launch
+```
+
+**Module resolution:** the bare `@ff-labs/fff-node` specifier is resolved with normal Node ESM resolution from the file that loads the server, so the package must be in a `node_modules` directory on that path (e.g. the plugin directory's own `node_modules`). A global `npm install -g` is **not** on that path — `NODE_PATH` does not apply to `import` — so a global install only works when `AGY_FAST_FFF_MODULE` points at the absolute path of the package's entry module. If the module cannot be imported or `FileFinder.create()` fails, every query falls back to the `auto` engine with a per-query `[note: fff fallback -> auto: …]` diagnostic and the server keeps running.
+
+**Readiness:** a new `FileFinder` is only handed out after its index is **fully** ready — the filename scan finished *and* the content/bigram warmup phase completed (`waitForIndexReady`). Gating only on the filename scan returns incomplete `text` / `regex` results, so the readiness wait is bounded by the remaining call budget and is never skipped. If the wait times out, the SDK reports an error for it, or the installed SDK does not expose `waitForIndexReady()`, the unready finder is destroyed, nothing is cached, and every query falls back to `auto` with the diagnostic note below.
+
+**Lifecycle:** at most 3 `FileFinder` instances are cached, keyed by normalized query root (LRU eviction destroys the oldest synchronously). MCP shutdown (SIGINT / SIGTERM / stdout close) destroys all of them before exit, and one-shot `--cli` runs disable `fff` entirely so no background index watcher survives the printed result.
+
+**Per-query fallback matrix** — each row runs on the `auto` engine instead (with the diagnostic note above):
+
+| Query / condition | Why `auto` runs instead |
+| :--- | :--- |
+| `multiline: true`, `outputMode: "count"`, `caseSensitive: false`, blank patterns | semantics not exposed by the fff index |
+| `symbol`, `related` (including their internal searches) | always bypassed |
+| explicit `path` / `glob` targeting hidden or default-ignored directories (`node_modules`, `dist`, `.git`, …) | not indexed by fff |
+| explicit lockfile / `*.min.*` / `*.map` targets, or globs that opt back into noise files | not indexed by fff |
+| `glob` with `sortBy: "mtime"`, `\|`-alternation / bare-keyword recovery, single-file targets | handled by the auto file walk |
+| `fuzzy` with a `glob` filter, a `fileType` filter, or a single-file target | auto ranking (one `fileSearch` page under-fills after filtering) |
+| any displayed file whose **entire content** is not valid UTF-8 (e.g. GB18030, including legacy lines after the first 8 KiB) | `auto` keeps `[encoding: … (read-only)]` labels and clean decoding |
+| non-ASCII patterns while `rg` is unavailable | `auto` decodes through Node |
+| SDK missing, `FileFinder.create()` failure, index not ready (warmup timeout, readiness error, or no `waitForIndexReady()` in the SDK), or grep/glob SDK errors | no usable `fff` index |
+
+Results reuse the existing `FileMatches` / `SearchLine` contracts, so rendering, truncation, budget fitting, and the `≤8.8 KB` inline cap are unchanged.
 
 ## Policy Compliance and Safety
 

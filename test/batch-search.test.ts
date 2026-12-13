@@ -3466,12 +3466,14 @@ describe("batch_search", () => {
     }
   });
 
-  it("routes AGY_FAST_SEARCH_ENGINE=auto|rg|node keeping ripgrep default for single-file and multi-file regex", async () => {
+  it("routes AGY_FAST_SEARCH_ENGINE=auto|rg|node|fff keeping ripgrep default for single-file and multi-file regex", async () => {
     assert.equal(parseSearchEngineMode(undefined), "auto");
     assert.equal(parseSearchEngineMode(""), "auto");
     assert.equal(parseSearchEngineMode("  AUTO "), "auto");
     assert.equal(parseSearchEngineMode("rg"), "rg");
     assert.equal(parseSearchEngineMode(" NODE "), "node");
+    assert.equal(parseSearchEngineMode("fff"), "fff");
+    assert.equal(parseSearchEngineMode(" FFF "), "fff");
     assert.equal(parseSearchEngineMode("unknown"), "auto");
 
     const engDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-engine-routing-"));

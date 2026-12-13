@@ -1,0 +1,971 @@
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+import { after, before, describe, it } from "node:test";
+import { runBatchSearch } from "../src/tools/batch-search.js";
+import {
+  destroyAllFffFinders,
+  disableFffForOneShotCli,
+  isFffDisabledForOneShotCli,
+  normalizeFffRoot,
+  resolveFffModuleSpecifier,
+} from "../src/utils/fff-search.js";
+
+const FAKE_FFF_SOURCE = String.raw`
+import { readFileSync, readdirSync } from "node:fs";
+import path from "node:path";
+
+export const state = { created: [], destroyed: [], calls: [], nextId: 1 };
+
+function fakeMode() {
+  return process.env.AGY_FAST_FFF_FAKE || "ok";
+}
+
+function walkSync(dir, root, out) {
+  const entries = readdirSync(dir, { withFileTypes: true }).sort(function (a, b) {
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  });
+  for (const entry of entries) {
+    if (entry.name === ".git") continue;
+    const abs = path.join(dir, entry.name);
+    if (entry.isDirectory()) walkSync(abs, root, out);
+    else if (entry.isFile()) out.push(path.relative(root, abs).split(path.sep).join("/"));
+  }
+  return out;
+}
+
+const GLOB_SPECIALS = new Set([".", "+", "^", "$", "{", "}", "(", ")", "|", "[", "]", "\\"]);
+
+function globToRegex(pattern) {
+  let out = "^";
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i];
+    if (ch === "*") {
+      if (pattern[i + 1] === "*") {
+        i += 1;
+        if (pattern[i + 1] === "/") {
+          i += 1;
+          out += "(?:.*/)?";
+        } else {
+          out += ".*";
+        }
+      } else {
+        out += "[^/]*";
+      }
+    } else if (ch === "?") {
+      out += "[^/]";
+    } else {
+      out += GLOB_SPECIALS.has(ch) ? "\\" + ch : ch;
+    }
+  }
+  return new RegExp(out + "$");
+}
+
+function fileItem(rel) {
+  return { relativePath: rel, fileName: rel.split("/").pop(), size: 0, modified: 0 };
+}
+
+function grepSync(basePath, query, opts) {
+  const mode = opts.mode === "regex" ? "regex" : "plain";
+  let re = null;
+  if (mode === "regex") {
+    try {
+      re = new RegExp(query);
+    } catch (err) {
+      return { ok: false, error: "invalid regex: " + err.message };
+    }
+  }
+  const before = Math.max(0, opts.beforeContext || 0);
+  const after = Math.max(0, opts.afterContext || 0);
+  const files = walkSync(basePath, basePath, []);
+  const items = [];
+  let totalMatched = 0;
+  for (const rel of files) {
+    let content = null;
+    try {
+      content = readFileSync(path.join(basePath, rel), "utf8");
+    } catch {
+      content = null;
+    }
+    if (content === null) continue;
+    const lines = content.replace(/\r\n/g, "\n").split("\n");
+    let perFile = 0;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      let idx = -1;
+      let len = 0;
+      if (mode === "plain") {
+        idx = line.indexOf(query);
+        len = query.length;
+      } else {
+        const m = re.exec(line);
+        if (m) {
+          idx = m.index;
+          len = m[0].length;
+          if (len === 0) len = 1;
+        }
+      }
+      if (idx < 0) continue;
+      totalMatched += 1;
+      if (opts.maxMatchesPerFile && perFile >= opts.maxMatchesPerFile) continue;
+      perFile += 1;
+      const startByte = Buffer.byteLength(line.slice(0, idx), "utf8");
+      items.push({
+        relativePath: rel,
+        lineNumber: i + 1,
+        col: startByte,
+        lineContent: line,
+        matchRanges: [[startByte, Buffer.byteLength(line.slice(0, idx + len), "utf8")]],
+        contextBefore: before ? lines.slice(Math.max(0, i - before), i) : [],
+        contextAfter: after ? lines.slice(i + 1, i + 1 + after) : [],
+        isBinary: false,
+      });
+    }
+  }
+  return { ok: true, value: { items, totalMatched, nextCursor: null } };
+}
+
+function makeFinder(basePath) {
+  const id = state.nextId++;
+  const finder = {
+    id,
+    basePath,
+    isDestroyed: false,
+    isScanning() {
+      return fakeMode() === "scanning";
+    },
+    waitForScan() {
+      return Promise.resolve({ ok: true, value: fakeMode() !== "scan-timeout" });
+    },
+    waitForIndexReady() {
+      state.calls.push({ kind: "waitForIndexReady", id });
+      const mode = fakeMode();
+      if (mode === "ready-fail") {
+        return Promise.resolve({ ok: false, error: "fake warmup failure" });
+      }
+      if (mode === "ready-timeout") return Promise.resolve({ ok: true, value: false });
+      if (mode === "ready-throw") return Promise.reject(new Error("fake warmup threw"));
+      return Promise.resolve({ ok: true, value: true });
+    },
+    grep(query, opts) {
+      const options = opts || {};
+      state.calls.push({ kind: "grep", id, query, options });
+      const mode = fakeMode();
+      if (mode === "grep-fail") return { ok: false, error: "fake grep failure" };
+      if (mode === "regex-fallback" && options.mode === "regex") {
+        return {
+          ok: true,
+          value: { items: [], totalMatched: 0, nextCursor: null, regexFallbackError: "fake regex compile error" },
+        };
+      }
+      const page = grepSync(basePath, query, options);
+      if (mode === "grep-binary-flag" && page.ok) {
+        // Mirrors the SDK 0.11.0 defect: plain text items randomly report isBinary.
+        page.value.items = page.value.items.map(function (item) {
+          return Object.assign({}, item, { isBinary: true });
+        });
+      }
+      return page;
+    },
+    glob(pattern, opts) {
+      const options = opts || {};
+      state.calls.push({ kind: "glob", id, pattern, options });
+      if (fakeMode() === "glob-fail") return { ok: false, error: "fake glob failure" };
+      const pageIndex = options.pageIndex || 0;
+      const pageSize = options.pageSize || 100;
+      const files = walkSync(basePath, basePath, []);
+      const re = globToRegex(pattern);
+      const matched = files.filter(function (rel) {
+        return re.test(rel);
+      });
+      const slice = matched.slice(pageIndex * pageSize, pageIndex * pageSize + pageSize);
+      return {
+        ok: true,
+        value: {
+          items: slice.map(fileItem),
+          totalMatched: matched.length,
+          totalFiles: files.length,
+        },
+      };
+    },
+    fileSearch(query, opts) {
+      const options = opts || {};
+      state.calls.push({ kind: "fileSearch", id, query, options });
+      if (fakeMode() === "fileSearch-fail") return { ok: false, error: "fake fileSearch failure" };
+      const files = walkSync(basePath, basePath, []);
+      const needle = query.toLowerCase();
+      const matched = files.filter(function (rel) {
+        return rel.toLowerCase().includes(needle);
+      });
+      const pageSize = options.pageSize || 100;
+      return {
+        ok: true,
+        value: {
+          items: matched.slice(0, pageSize).map(fileItem),
+          totalMatched: matched.length,
+          totalFiles: files.length,
+        },
+      };
+    },
+    destroy() {
+      if (this.isDestroyed) return;
+      this.isDestroyed = true;
+      state.destroyed.push(id);
+    },
+  };
+  // Older-SDK shape: the readiness gate is absent, so content search must fall back.
+  if (fakeMode() === "ready-missing") delete finder.waitForIndexReady;
+  return finder;
+}
+
+export const FileFinder = {
+  create(options) {
+    if (fakeMode() === "create-fail") return { ok: false, error: "fake create failure" };
+    const finder = makeFinder(options.basePath);
+    state.created.push({ id: finder.id, basePath: finder.basePath });
+    return { ok: true, value: finder };
+  },
+};
+
+export function closeLibrary() {}
+`;
+
+const FAKE_MISSING_EXPORT_SOURCE = "export const notAFileFinder = {};\n";
+
+interface FakeState {
+  created: Array<{ id: number; basePath: string }>;
+  destroyed: number[];
+  calls: Array<Record<string, unknown>>;
+  nextId: number;
+}
+
+const FALLBACK_NOTE = "[note: fff fallback -> auto: ";
+
+describe("fff search engine", () => {
+  let tmpDir: string;
+  let fakeDir: string;
+  let fakeModulePath: string;
+  let missingExportPath: string;
+  let fakeState: FakeState;
+  const prevEnv = {
+    engine: process.env.AGY_FAST_SEARCH_ENGINE,
+    module: process.env.AGY_FAST_FFF_MODULE,
+    fake: process.env.AGY_FAST_FFF_FAKE,
+  };
+
+  function enableFff(modulePath: string = fakeModulePath): void {
+    process.env.AGY_FAST_SEARCH_ENGINE = "fff";
+    process.env.AGY_FAST_FFF_MODULE = modulePath;
+  }
+
+  function restoreEnv(): void {
+    if (prevEnv.engine === undefined) delete process.env.AGY_FAST_SEARCH_ENGINE;
+    else process.env.AGY_FAST_SEARCH_ENGINE = prevEnv.engine;
+    if (prevEnv.module === undefined) delete process.env.AGY_FAST_FFF_MODULE;
+    else process.env.AGY_FAST_FFF_MODULE = prevEnv.module;
+    if (prevEnv.fake === undefined) delete process.env.AGY_FAST_FFF_FAKE;
+    else process.env.AGY_FAST_FFF_FAKE = prevEnv.fake;
+  }
+
+  function resetFakeState(): void {
+    destroyAllFffFinders();
+    fakeState.created.length = 0;
+    fakeState.destroyed.length = 0;
+    fakeState.calls.length = 0;
+  }
+
+  function autoSearch(input: Parameters<typeof runBatchSearch>[0]) {
+    // Same auto-engine decision (rg when installed, Node otherwise) the fff
+    // fallback would use, so parity assertions compare like with like.
+    const savedEngine = process.env.AGY_FAST_SEARCH_ENGINE;
+    delete process.env.AGY_FAST_SEARCH_ENGINE;
+    return runBatchSearch(input).finally(() => {
+      if (savedEngine === undefined) delete process.env.AGY_FAST_SEARCH_ENGINE;
+      else process.env.AGY_FAST_SEARCH_ENGINE = savedEngine;
+    });
+  }
+
+  before(async () => {
+    fakeDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fff-fake-"));
+    fakeModulePath = path.join(fakeDir, "fake-fff.mjs");
+    missingExportPath = path.join(fakeDir, "fake-fff-missing-export.mjs");
+    await fs.writeFile(fakeModulePath, FAKE_FFF_SOURCE, "utf8");
+    await fs.writeFile(missingExportPath, FAKE_MISSING_EXPORT_SOURCE, "utf8");
+    const fakeModule = (await import(pathToFileURL(fakeModulePath).href)) as { state: FakeState };
+    fakeState = fakeModule.state;
+
+    tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fff-search-"));
+    await fs.mkdir(path.join(tmpDir, "src"), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, "docs"), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, "node_modules", "pkg"), { recursive: true });
+    await fs.mkdir(path.join(tmpDir, ".hidden"), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, "src", "app.ts"),
+      [
+        "// header",
+        'export const needle = "needle-value";',
+        "// middle",
+        'export const other = "needle-again";',
+        "// tail",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(tmpDir, "src", "beta.ts"),
+      ['export const beta = "needle-beta";', ""].join("\n"),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(tmpDir, "src", "util.ts"),
+      ['export const helper = "no match here";', ""].join("\n"),
+      "utf8",
+    );
+    await fs.writeFile(path.join(tmpDir, "docs", "readme.md"), "# Needle docs\n", "utf8");
+    await fs.writeFile(
+      path.join(tmpDir, "node_modules", "pkg", "index.ts"),
+      ['export const needle = "noise";', ""].join("\n"),
+      "utf8",
+    );
+    await fs.writeFile(
+      path.join(tmpDir, ".hidden", "secret.ts"),
+      ['export const needle = "hidden";', ""].join("\n"),
+      "utf8",
+    );
+  });
+
+  after(async () => {
+    destroyAllFffFinders();
+    restoreEnv();
+    delete process.env.AGY_FAST_FFF_FAKE;
+    await fs.rm(fakeDir, { recursive: true, force: true });
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("resolves the fff module specifier and normalizes index roots", () => {
+    const saved = process.env.AGY_FAST_FFF_MODULE;
+    try {
+      delete process.env.AGY_FAST_FFF_MODULE;
+      assert.equal(resolveFffModuleSpecifier(), "@ff-labs/fff-node");
+      process.env.AGY_FAST_FFF_MODULE = "  ./local/fff.mjs  ";
+      assert.equal(resolveFffModuleSpecifier(), "./local/fff.mjs");
+      process.env.AGY_FAST_FFF_MODULE = "   ";
+      assert.equal(resolveFffModuleSpecifier(), "@ff-labs/fff-node");
+    } finally {
+      if (saved === undefined) delete process.env.AGY_FAST_FFF_MODULE;
+      else process.env.AGY_FAST_FFF_MODULE = saved;
+    }
+    assert.equal(
+      normalizeFffRoot(`${tmpDir}${path.sep}src${path.sep}..${path.sep}src`),
+      normalizeFffRoot(path.join(tmpDir, "src")),
+    );
+    assert.equal(
+      normalizeFffRoot(path.join(tmpDir, "src") + path.sep),
+      normalizeFffRoot(path.join(tmpDir, "src")),
+    );
+  });
+
+  it("routes text queries through FileFinder.grep in plain mode with parity to the auto engine", async () => {
+    resetFakeState();
+    enableFff();
+    const input = {
+      cwd: tmpDir,
+      queries: [{ type: "text" as const, pattern: "needle", path: "src/app.ts" }],
+    };
+    const fffRes = await runBatchSearch(input);
+    assert.equal(fffRes.isError, false);
+    assert.ok(!fffRes.text.includes(FALLBACK_NOTE), fffRes.text);
+    assert.equal(fakeState.created.length, 1);
+    const grepCall = fakeState.calls.find((call) => call.kind === "grep") as
+      | {
+          query: string;
+          options: {
+            mode?: string;
+            smartCase?: boolean;
+            timeBudgetMs?: number;
+            enforceTimeBudget?: boolean;
+          };
+        }
+      | undefined;
+    assert.equal(grepCall?.query, "needle");
+    assert.equal(grepCall?.options.mode, "plain");
+    assert.equal(grepCall?.options.smartCase, false);
+    // Zero-match native scans must be interruptible at the call deadline.
+    assert.equal(grepCall?.options.enforceTimeBudget, true);
+    const grepTimeBudget = grepCall?.options.timeBudgetMs;
+    assert.ok(
+      typeof grepTimeBudget === "number" && grepTimeBudget > 0,
+      "the remaining call budget is passed to the native grep",
+    );
+
+    const autoRes = await autoSearch(input);
+    assert.equal(fffRes.text, autoRes.text);
+    assert.match(fffRes.text, /src\/app\.ts/);
+    assert.match(fffRes.text, /needle-value/);
+  });
+
+  it("routes regex queries through FileFinder.grep in regex mode with parity to the auto engine", async () => {
+    resetFakeState();
+    enableFff();
+    const input = {
+      cwd: tmpDir,
+      queries: [{ type: "regex" as const, pattern: "needle-(value|again)", path: "src/app.ts" }],
+    };
+    const fffRes = await runBatchSearch(input);
+    assert.equal(fffRes.isError, false);
+    assert.ok(!fffRes.text.includes(FALLBACK_NOTE), fffRes.text);
+    const grepCall = fakeState.calls.find((call) => call.kind === "grep") as
+      | { options: { mode?: string } }
+      | undefined;
+    assert.equal(grepCall?.options.mode, "regex");
+    const autoRes = await autoSearch(input);
+    assert.equal(fffRes.text, autoRes.text);
+  });
+
+  it("keeps context lines, truncation and multi-file filtering identical to the auto engine", async () => {
+    resetFakeState();
+    enableFff();
+    const contextInput = {
+      cwd: tmpDir,
+      queries: [
+        { type: "text" as const, pattern: "needle", path: "src/app.ts", contextLines: 1 },
+      ],
+    };
+    const fffContext = await runBatchSearch(contextInput);
+    const autoContext = await autoSearch(contextInput);
+    assert.equal(fffContext.text, autoContext.text);
+    assert.match(fffContext.text, /1- \/\/ header/);
+    assert.match(fffContext.text, /5- \/\/ tail/);
+
+    const truncatedInput = {
+      cwd: tmpDir,
+      queries: [{ type: "text" as const, pattern: "needle", path: "src/app.ts", maxResults: 1 }],
+    };
+    const fffTruncated = await runBatchSearch(truncatedInput);
+    const autoTruncated = await autoSearch(truncatedInput);
+    assert.equal(fffTruncated.text, autoTruncated.text);
+    assert.match(fffTruncated.text, /truncated/);
+
+    // Multi-file: node_modules and dot-directories stay excluded on both engines.
+    const multi = await runBatchSearch({
+      cwd: tmpDir,
+      queries: [{ type: "text" as const, pattern: "needle", maxResults: 10 }],
+    });
+    assert.equal(multi.isError, false);
+    assert.ok(!multi.text.includes("node_modules"), multi.text);
+    assert.ok(!multi.text.includes(".hidden"), multi.text);
+    assert.match(multi.text, /src\/app\.ts/);
+    assert.match(multi.text, /src\/beta\.ts/);
+  });
+
+  it("keeps text matches that the SDK wrongly flags as isBinary", async () => {
+    resetFakeState();
+    enableFff();
+    process.env.AGY_FAST_FFF_FAKE = "grep-binary-flag";
+    try {
+      const singleInput = {
+        cwd: tmpDir,
+        queries: [{ type: "text" as const, pattern: "needle", path: "src/app.ts" }],
+      };
+      const singleRes = await runBatchSearch(singleInput);
+      const singleAuto = await autoSearch(singleInput);
+      assert.equal(singleRes.isError, false);
+      assert.ok(!singleRes.text.includes(FALLBACK_NOTE), singleRes.text);
+      assert.equal(singleRes.text, singleAuto.text);
+      assert.match(singleRes.text, /src\/app\.ts/);
+      assert.match(singleRes.text, /needle-value/);
+      assert.match(singleRes.text, /needle-again/);
+
+      const multiInput = {
+        cwd: tmpDir,
+        queries: [{ type: "text" as const, pattern: "needle", maxResults: 10 }],
+      };
+      const multiRes = await runBatchSearch(multiInput);
+      assert.equal(multiRes.isError, false);
+      assert.ok(!multiRes.text.includes(FALLBACK_NOTE), multiRes.text);
+      assert.match(multiRes.text, /src\/app\.ts/);
+      assert.match(multiRes.text, /needle-value/);
+      assert.match(multiRes.text, /needle-again/);
+      assert.match(multiRes.text, /src\/beta\.ts/);
+      assert.match(multiRes.text, /needle-beta/);
+      // The stale flag must not swallow lines the auto engine reports.
+      const autoLines = (await autoSearch(multiInput)).text
+        .split("\n")
+        .filter((line) => line.includes("needle"));
+      assert.ok(autoLines.length >= 3, autoLines.join("\n"));
+      for (const line of autoLines) assert.ok(multiRes.text.includes(line), line);
+    } finally {
+      delete process.env.AGY_FAST_FFF_FAKE;
+    }
+  });
+
+  it("still falls back when a matched file is genuinely binary", async () => {
+    const binDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fff-binary-"));
+    try {
+      await fs.writeFile(
+        path.join(binDir, "blob.dat"),
+        Buffer.concat([
+          Buffer.from("needle payload", "ascii"),
+          Buffer.from([0, 0, 0]),
+          Buffer.from("tail", "ascii"),
+        ]),
+      );
+      resetFakeState();
+      enableFff();
+      const res = await runBatchSearch({
+        cwd: binDir,
+        queries: [{ type: "text" as const, pattern: "needle" }],
+      });
+      assert.equal(res.isError, false);
+      assert.ok(res.text.includes(FALLBACK_NOTE), res.text);
+      assert.match(res.text, /blob\.dat is a binary file/);
+      // Only the real file bytes decide: the rendered output is the auto result.
+      const autoRes = await autoSearch({
+        cwd: binDir,
+        queries: [{ type: "text" as const, pattern: "needle" }],
+      });
+      assert.equal(
+        res.text.replace(/\n\[note: fff fallback -> auto: [^\]]*\]/g, ""),
+        autoRes.text,
+      );
+    } finally {
+      await fs.rm(binDir, { recursive: true, force: true });
+    }
+  });
+
+  it("routes glob queries through FileFinder.glob and keeps npm-glob basename semantics", async () => {
+    resetFakeState();
+    enableFff();
+    const globInput = {
+      cwd: tmpDir,
+      queries: [{ type: "glob" as const, pattern: "**/*.ts" }],
+    };
+    const fffRes = await runBatchSearch(globInput);
+    assert.equal(fffRes.isError, false);
+    const globCall = fakeState.calls.find((call) => call.kind === "glob") as
+      | { pattern: string }
+      | undefined;
+    assert.equal(globCall?.pattern, "**/*.ts");
+    assert.ok(!fffRes.text.includes("node_modules"), fffRes.text);
+    assert.ok(!fffRes.text.includes(".hidden"), fffRes.text);
+    const autoRes = await autoSearch(globInput);
+    assert.equal(fffRes.text, autoRes.text);
+
+    const bareGlob = await runBatchSearch({
+      cwd: tmpDir,
+      queries: [{ type: "glob" as const, pattern: "*.md" }],
+    });
+    assert.equal(bareGlob.isError, false);
+    const bareCall = fakeState.calls.filter((call) => call.kind === "glob").at(-1) as
+      | { pattern: string }
+      | undefined;
+    assert.equal(bareCall?.pattern, "**/*.md");
+    assert.match(bareGlob.text, /docs\/readme\.md/);
+  });
+
+  it("routes fuzzy queries through FileFinder.fileSearch and falls back for file-type filters", async () => {
+    resetFakeState();
+    enableFff();
+    const fffRes = await runBatchSearch({
+      cwd: tmpDir,
+      queries: [{ type: "fuzzy" as const, pattern: "app" }],
+    });
+    assert.equal(fffRes.isError, false);
+    const searchCall = fakeState.calls.find((call) => call.kind === "fileSearch") as
+      | { query: string; options: { pageSize?: number } }
+      | undefined;
+    assert.equal(searchCall?.query, "app");
+    assert.equal(searchCall?.options.pageSize, 30);
+    assert.match(fffRes.text, /src\/app\.ts/);
+
+    const typedInput = {
+      cwd: tmpDir,
+      queries: [{ type: "fuzzy" as const, pattern: "readme", fileType: "markdown" }],
+    };
+    const typed = await runBatchSearch(typedInput);
+    const typedAuto = await autoSearch(typedInput);
+    assert.equal(typed.isError, false);
+    // A single fileSearch page would under-fill once fileType filters it.
+    assert.ok(typed.text.includes(FALLBACK_NOTE), typed.text);
+    assert.match(typed.text, /fileType-filtered/);
+    assert.equal(
+      typed.text.replace(/\n\[note: fff fallback -> auto: [^\]]*\]/g, ""),
+      typedAuto.text,
+    );
+    assert.match(typed.text, /docs\/readme\.md/);
+    assert.ok(!typed.text.includes(".ts"));
+  });
+
+  it("falls back for fileType fuzzy queries so multi-file results match the auto engine", async () => {
+    const mixedDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fff-fuzzy-type-"));
+    try {
+      for (const name of ["app-alpha.md", "app-beta.txt", "app-gamma.ts", "app-delta.ts"]) {
+        await fs.writeFile(path.join(mixedDir, name), "needle\n", "utf8");
+      }
+      resetFakeState();
+      enableFff();
+      const input = {
+        cwd: mixedDir,
+        queries: [
+          { type: "fuzzy" as const, pattern: "app", fileType: "typescript", maxResults: 2 },
+        ],
+      };
+      const fffRes = await runBatchSearch(input);
+      const autoRes = await autoSearch(input);
+      assert.equal(fffRes.isError, false);
+      assert.ok(fffRes.text.includes(FALLBACK_NOTE), fffRes.text);
+      assert.match(fffRes.text, /fileType-filtered/);
+      assert.equal(
+        fffRes.text.replace(/\n\[note: fff fallback -> auto: [^\]]*\]/g, ""),
+        autoRes.text,
+      );
+      // The first fileSearch page holds the two non-TypeScript files, so filtering
+      // that single page would have reported no matches at all.
+      assert.match(fffRes.text, /app-gamma\.ts/);
+      assert.ok(!fffRes.text.includes("app-alpha.md"), fffRes.text);
+    } finally {
+      await fs.rm(mixedDir, { recursive: true, force: true });
+    }
+  });
+
+  it("falls back per query whenever fff cannot preserve auto-engine semantics", async () => {
+    resetFakeState();
+    enableFff();
+    const cases: Array<{ input: Parameters<typeof runBatchSearch>[0]; reason: RegExp }> = [
+      {
+        input: { cwd: tmpDir, queries: [{ type: "text", pattern: "needle", multiline: true }] },
+        reason: /multiline/,
+      },
+      {
+        input: { cwd: tmpDir, queries: [{ type: "text", pattern: "needle", outputMode: "count" }] },
+        reason: /outputMode "count"/,
+      },
+      {
+        input: { cwd: tmpDir, queries: [{ type: "text", pattern: "needle", caseSensitive: false }] },
+        reason: /case-insensitive/,
+      },
+      {
+        input: { cwd: tmpDir, queries: [{ type: "glob", pattern: "**/*.ts", sortBy: "mtime" }] },
+        reason: /sortBy "mtime"/,
+      },
+      {
+        input: { cwd: tmpDir, queries: [{ type: "fuzzy", pattern: "app", glob: "*.ts" }] },
+        reason: /glob-filtered/,
+      },
+      {
+        input: { cwd: tmpDir, queries: [{ type: "text", pattern: "needle", path: ".hidden" }] },
+        reason: /hidden/,
+      },
+    ];
+    for (const testCase of cases) {
+      const fffRes = await runBatchSearch(testCase.input);
+      const autoRes = await autoSearch(testCase.input);
+      assert.equal(fffRes.isError, false);
+      assert.ok(fffRes.text.includes(FALLBACK_NOTE), fffRes.text);
+      assert.match(fffRes.text, testCase.reason);
+      assert.equal(
+        fffRes.text.replace(/\n\[note: fff fallback -> auto: [^\]]*\]/g, ""),
+        autoRes.text,
+        fffRes.text,
+      );
+    }
+    assert.equal(fakeState.created.length, 0);
+  });
+
+  it("bypasses fff for symbol and related queries", async () => {
+    resetFakeState();
+    enableFff();
+    const symbolInput = {
+      cwd: tmpDir,
+      queries: [{ type: "symbol" as const, pattern: "needle" }],
+    };
+    const symbolRes = await runBatchSearch(symbolInput);
+    const symbolAuto = await autoSearch(symbolInput);
+    assert.equal(symbolRes.isError, false);
+    assert.equal(symbolRes.text, symbolAuto.text);
+    assert.ok(!symbolRes.text.includes(FALLBACK_NOTE));
+    assert.equal(fakeState.calls.length, 0);
+    assert.equal(fakeState.created.length, 0);
+
+    // `related` bypasses fff too, including its internal text searches.
+    const relatedInput = {
+      cwd: tmpDir,
+      queries: [{ type: "related" as const, pattern: "src/app.ts" }],
+    };
+    const relatedRes = await runBatchSearch(relatedInput);
+    const relatedAuto = await autoSearch(relatedInput);
+    assert.equal(relatedRes.isError, false);
+    assert.equal(relatedRes.text, relatedAuto.text);
+    assert.ok(!relatedRes.text.includes(FALLBACK_NOTE), relatedRes.text);
+    assert.equal(fakeState.calls.length, 0);
+    assert.equal(fakeState.created.length, 0);
+  });
+
+  it("falls back to auto when the SDK cannot be imported or created", async () => {
+    resetFakeState();
+    const input = { cwd: tmpDir, queries: [{ type: "text" as const, pattern: "needle" }] };
+    const autoRes = await autoSearch(input);
+
+    enableFff(path.join(fakeDir, "does-not-exist.mjs"));
+    const missingModule = await runBatchSearch(input);
+    assert.equal(missingModule.isError, false);
+    assert.ok(missingModule.text.includes(FALLBACK_NOTE), missingModule.text);
+    assert.match(missingModule.text, /cannot import/);
+    assert.equal(
+      missingModule.text.replace(/\n\[note: fff fallback -> auto: [^\]]*\]/g, ""),
+      autoRes.text,
+    );
+
+    enableFff(missingExportPath);
+    const missingExport = await runBatchSearch(input);
+    assert.match(missingExport.text, /does not export FileFinder\.create/);
+
+    enableFff();
+    process.env.AGY_FAST_FFF_FAKE = "create-fail";
+    try {
+      const createFail = await runBatchSearch(input);
+      assert.match(createFail.text, /FileFinder\.create\(\) failed/);
+    } finally {
+      delete process.env.AGY_FAST_FFF_FAKE;
+    }
+
+    process.env.AGY_FAST_FFF_FAKE = "grep-fail";
+    try {
+      const grepFail = await runBatchSearch(input);
+      assert.match(grepFail.text, /fff grep failed: fake grep failure/);
+    } finally {
+      delete process.env.AGY_FAST_FFF_FAKE;
+    }
+
+    process.env.AGY_FAST_FFF_FAKE = "regex-fallback";
+    try {
+      const regexFallback = await runBatchSearch({
+        cwd: tmpDir,
+        queries: [{ type: "regex" as const, pattern: "needle-" }],
+      });
+      assert.match(regexFallback.text, /regex engine rejected/);
+    } finally {
+      delete process.env.AGY_FAST_FFF_FAKE;
+    }
+  });
+
+  it("falls back when a displayed file is not valid UTF-8 so legacy encodings stay labelled", async () => {
+    const gbkDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fff-gbk-"));
+    try {
+      const gbkPy = Buffer.concat([
+        Buffer.from("def calc_gbk(): # ", "ascii"),
+        Buffer.from([0xb2, 0xe2, 0xca, 0xd4]),
+        Buffer.from("\r\n    return 42\r\n", "ascii"),
+      ]);
+      await fs.writeFile(path.join(gbkDir, "legacy.py"), gbkPy);
+      resetFakeState();
+      enableFff();
+      const res = await runBatchSearch({
+        cwd: gbkDir,
+        queries: [{ type: "text" as const, pattern: "calc_gbk" }],
+      });
+      assert.equal(res.isError, false);
+      assert.ok(res.text.includes(FALLBACK_NOTE), res.text);
+      assert.match(res.text, /not valid UTF-8/);
+      assert.match(res.text, /legacy\.py \[encoding: gb18030 \(read-only\)\]/);
+      assert.ok(!res.text.includes("\uFFFD"), res.text);
+    } finally {
+      await fs.rm(gbkDir, { recursive: true, force: true });
+    }
+  });
+
+  it("validates the whole displayed file so GB18030 bytes past the first 8 KiB still fall back", async () => {
+    const gbkDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fff-gbk-tail-"));
+    try {
+      const padding: string[] = [];
+      while (padding.length < 200) {
+        padding.push(`# ascii padding line ${padding.length} ${"x".repeat(40)}`);
+      }
+      const prefix = `${padding.join("\n")}\n`;
+      assert.ok(
+        Buffer.byteLength(prefix, "ascii") > 8192,
+        "fixture prefix exceeds the 8 KiB head slice",
+      );
+      const tail = Buffer.concat([
+        Buffer.from("def legacy_tail(): # ", "ascii"),
+        Buffer.from([0xb2, 0xe2, 0xca, 0xd4]),
+        Buffer.from("\r\n    return 7\r\n", "ascii"),
+      ]);
+      await fs.writeFile(
+        path.join(gbkDir, "legacy_tail.py"),
+        Buffer.concat([Buffer.from(prefix, "ascii"), tail]),
+      );
+      resetFakeState();
+      enableFff();
+      const input = {
+        cwd: gbkDir,
+        queries: [{ type: "text" as const, pattern: "legacy_tail" }],
+      };
+      const res = await runBatchSearch(input);
+      const autoRes = await autoSearch(input);
+      assert.equal(res.isError, false);
+      assert.ok(res.text.includes(FALLBACK_NOTE), res.text);
+      assert.match(res.text, /not valid UTF-8/);
+      assert.match(res.text, /legacy_tail\.py \[encoding: gb18030 \(read-only\)\]/);
+      assert.ok(!res.text.includes("\uFFFD"), res.text);
+      assert.equal(
+        res.text.replace(/\n\[note: fff fallback -> auto: [^\]]*\]/g, ""),
+        autoRes.text,
+      );
+    } finally {
+      await fs.rm(gbkDir, { recursive: true, force: true });
+    }
+  });
+
+  it("caches one FileFinder per normalized root and evicts beyond the LRU bound", async () => {
+    resetFakeState();
+    enableFff();
+    const dirs: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), `agy-fast-fff-lru-${i}-`));
+      await fs.writeFile(path.join(dir, "note.txt"), "needle\n", "utf8");
+      dirs.push(dir);
+    }
+    try {
+      const run = (cwd: string) =>
+        runBatchSearch({ cwd, queries: [{ type: "text" as const, pattern: "needle" }] });
+
+      await run(dirs[0]!);
+      await run(dirs[0]!);
+      await run(dirs[0]!);
+      assert.equal(fakeState.created.length, 1, "one FileFinder per root");
+      assert.equal(fakeState.destroyed.length, 0);
+
+      await run(dirs[1]!);
+      await run(dirs[2]!);
+      assert.equal(fakeState.created.length, 3);
+
+      await run(dirs[3]!);
+      assert.equal(fakeState.created.length, 4);
+      assert.equal(fakeState.destroyed.length, 1, "LRU eviction keeps at most 3 finders");
+      assert.equal(fakeState.destroyed[0], fakeState.created[0]!.id);
+
+      destroyAllFffFinders();
+      assert.equal(fakeState.destroyed.length, 4);
+      await run(dirs[3]!);
+      assert.equal(fakeState.created.length, 5, "destroyed finders are recreated on demand");
+    } finally {
+      for (const dir of dirs) {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it("awaits full index readiness before issuing any query", async () => {
+    resetFakeState();
+    enableFff();
+    const res = await runBatchSearch({
+      cwd: tmpDir,
+      queries: [
+        { type: "text" as const, pattern: "needle" },
+        { type: "glob" as const, pattern: "**/*.ts" },
+        { type: "fuzzy" as const, pattern: "app" },
+      ],
+    });
+    assert.equal(res.isError, false);
+    assert.ok(!res.text.includes(FALLBACK_NOTE), res.text);
+    const kinds = fakeState.calls.map((call) => String(call.kind));
+    const readyIndex = kinds.indexOf("waitForIndexReady");
+    // Readiness is awaited once per finder, so the same-root queries share it.
+    assert.equal(kinds.filter((kind) => kind === "waitForIndexReady").length, 1);
+    assert.ok(readyIndex >= 0, "waitForIndexReady was awaited");
+    for (const kind of ["grep", "glob", "fileSearch"]) {
+      const queryIndex = kinds.indexOf(kind);
+      assert.ok(queryIndex > readyIndex, `${kind} ran only after the index reported ready`);
+    }
+    assert.equal(fakeState.created.length, 1);
+  });
+
+  it("falls back to auto when the index never becomes ready and never caches the unready finder", async () => {
+    const cases: Array<{
+      mode: string;
+      input: Parameters<typeof runBatchSearch>[0];
+      reason: RegExp;
+    }> = [
+      {
+        mode: "ready-fail",
+        input: { cwd: tmpDir, queries: [{ type: "text" as const, pattern: "needle" }] },
+        reason: /fff index readiness failed.*fake warmup failure/,
+      },
+      {
+        mode: "ready-timeout",
+        input: { cwd: tmpDir, queries: [{ type: "text" as const, pattern: "needle" }] },
+        reason: /fff index did not become ready/,
+      },
+      {
+        mode: "ready-throw",
+        input: { cwd: tmpDir, queries: [{ type: "text" as const, pattern: "needle" }] },
+        reason: /fff index readiness failed.*fake warmup threw/,
+      },
+      {
+        mode: "ready-missing",
+        input: { cwd: tmpDir, queries: [{ type: "text" as const, pattern: "needle" }] },
+        reason: /waitForIndexReady\(\) is not exposed/,
+      },
+      {
+        mode: "ready-timeout",
+        input: { cwd: tmpDir, queries: [{ type: "glob" as const, pattern: "**/*.ts" }] },
+        reason: /fff index did not become ready/,
+      },
+      {
+        mode: "ready-fail",
+        input: { cwd: tmpDir, queries: [{ type: "fuzzy" as const, pattern: "app" }] },
+        reason: /fff index readiness failed/,
+      },
+    ];
+    for (const testCase of cases) {
+      resetFakeState();
+      enableFff();
+      process.env.AGY_FAST_FFF_FAKE = testCase.mode;
+      try {
+        const fffRes = await runBatchSearch(testCase.input);
+        const autoRes = await autoSearch(testCase.input);
+        assert.equal(fffRes.isError, false);
+        assert.ok(fffRes.text.includes(FALLBACK_NOTE), fffRes.text);
+        assert.match(fffRes.text, testCase.reason);
+        assert.equal(
+          fffRes.text.replace(/\n\[note: fff fallback -> auto: [^\]]*\]/g, ""),
+          autoRes.text,
+          fffRes.text,
+        );
+        // No content query ever reached the unready finder.
+        assert.deepEqual(
+          fakeState.calls.filter((call) => call.kind !== "waitForIndexReady"),
+          [],
+          `${testCase.mode} must not query an unready index`,
+        );
+        // The unready finder is destroyed instead of cached.
+        assert.equal(fakeState.created.length, 1);
+        assert.deepEqual(fakeState.destroyed, [fakeState.created[0]!.id]);
+      } finally {
+        delete process.env.AGY_FAST_FFF_FAKE;
+      }
+      // Nothing was cached: the next query creates a fresh finder and succeeds.
+      const retry = await runBatchSearch(testCase.input);
+      assert.equal(fakeState.created.length, 2, `${testCase.mode} left no cached finder`);
+      assert.ok(!retry.text.includes(FALLBACK_NOTE), retry.text);
+    }
+  });
+
+  it("disables fff for one-shot --cli runs", async () => {
+    resetFakeState();
+    enableFff();
+    assert.equal(isFffDisabledForOneShotCli(), false);
+    disableFffForOneShotCli();
+    assert.equal(isFffDisabledForOneShotCli(), true);
+    // The flag is process-global and intentionally irreversible for this run.
+    const input = { cwd: tmpDir, queries: [{ type: "text" as const, pattern: "needle" }] };
+    const fffRes = await runBatchSearch(input);
+    const autoRes = await autoSearch(input);
+    assert.equal(fffRes.text, autoRes.text);
+    assert.equal(fakeState.calls.length, 0);
+    assert.equal(fakeState.created.length, 0);
+  });
+});

@@ -46,6 +46,9 @@ for (const entry of entrypoints) {
     minify: false,
     sourcemap: false,
     legalComments: "none",
+    // The experimental fff engine loads @ff-labs/fff-node dynamically at
+    // runtime; it must stay an external import, never a bundled dependency.
+    external: ["@ff-labs/fff-node"],
     banner: { js: entry.banner },
   });
   if (entry.executable && process.platform !== "win32") {
