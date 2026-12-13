@@ -390,6 +390,8 @@ AGY_FAST_SEARCH_ENGINE=fff agy               # enable for one host launch
 
 **Lifecycle:** at most 3 `FileFinder` instances are cached, keyed by normalized query root (LRU eviction destroys the oldest synchronously). MCP shutdown (SIGINT / SIGTERM / stdout close) destroys all of them before exit, and one-shot `--cli` runs disable `fff` entirely so no background index watcher survives the printed result.
 
+**Bounded content page:** a `text` / `regex` query fetches exactly **one** `grep` page, sized from its own truncation window (`maxResults + 1` matches, i.e. at most 201 items), and never asks for a continuation page. If the SDK returns no `nextCursor`, that page is the whole result set and the selection loop shared with `ripgrep` runs unchanged (path-ordered files, `min(maxResults, 50)` per-file cap, context lines, `totalMatches ≤ maxResults`, truncation flags). If the SDK reports more matches, the page is only a prefix of an **index-ordered** match list, which can never reproduce `ripgrep`'s path-ordered selection, so the query re-runs on `auto` immediately with the diagnostic note below. Nothing is materialized across pages: small result sets keep the in-process index win, large ones pay one bounded page before falling back. This is a bounded-latency trade-off, not a universal speedup — a scanned `auto` run remains the reference for any result too large for its page.
+
 **Per-query fallback matrix** — each row runs on the `auto` engine instead (with the diagnostic note above):
 
 | Query / condition | Why `auto` runs instead |
@@ -402,6 +404,7 @@ AGY_FAST_SEARCH_ENGINE=fff agy               # enable for one host launch
 | `fuzzy` with a `glob` filter, a `fileType` filter, or a single-file target | auto ranking (one `fileSearch` page under-fills after filtering) |
 | any displayed file whose **entire content** is not valid UTF-8 (e.g. GB18030, including legacy lines after the first 8 KiB) | `auto` keeps `[encoding: … (read-only)]` labels and clean decoding |
 | non-ASCII patterns while `rg` is unavailable | `auto` decodes through Node |
+| a `text` / `regex` result that needs more than one bounded page (`maxResults + 1` matches) | `fff` pages are index-ordered, so only `auto` can rebuild the path-ordered, `maxResults`-bounded selection |
 | SDK missing, `FileFinder.create()` failure, index not ready (warmup timeout, readiness error, or no `waitForIndexReady()` in the SDK), or grep/glob SDK errors | no usable `fff` index |
 
 Results reuse the existing `FileMatches` / `SearchLine` contracts, so rendering, truncation, budget fitting, and the `≤8.8 KB` inline cap are unchanged.

@@ -3260,8 +3260,6 @@ function wrapCustomFitWithPermNote(
 }
 
 const FFF_MAX_FILE_BYTES = 2 * 1024 * 1024;
-const FFF_GREP_PAGE_SIZE = 1000;
-const FFF_GREP_MAX_PAGES = 200;
 const FFF_GLOB_PAGE_SIZE = 500;
 const FFF_GLOB_MAX_PAGES = 40;
 const FFF_SCAN_WAIT_TIMEOUT_MS = 15_000;
@@ -3446,103 +3444,105 @@ async function runTextOrRegexWithFff(
 
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
   const matchCapPerFile = summary ? 1 : perFileCap + 1;
+  // One bounded page covers everything the ordered, truncated output can show:
+  // the result never consumes more than `maxResults` matches, and `clampInt`
+  // keeps `maxResults` in 1..200, so the page stays within 2..201 matches.
+  const boundedPageSize = Math.max(1, maxResults + 1);
   const byFile = new Map<string, Map<number, SearchLine>>();
   const displayToAbs = new Map<string, string>();
-  let pages = 0;
-  let paginationTruncated = false;
-  let budgetExceeded = !acquired.scanCompleted;
-  let cursor: unknown;
+  const budgetExceeded = !acquired.scanCompleted;
+  if (Date.now() >= budget.callDeadline) {
+    // The call budget is already spent: report an empty, truncated page instead
+    // of starting a native grep that only the SDK could interrupt.
+    return {
+      ok: true,
+      value: { files: [], totalMatches: 0, truncated: true, budgetExceeded: true },
+    };
+  }
   try {
-    for (;;) {
-      if (Date.now() >= budget.callDeadline) {
-        paginationTruncated = true;
-        budgetExceeded = true;
-        break;
+    const page = finder.grep(query.pattern, {
+      mode: query.type === "text" ? "plain" : "regex",
+      smartCase: false,
+      maxFileSize: FFF_MAX_FILE_BYTES,
+      maxMatchesPerFile: matchCapPerFile,
+      pageSize: boundedPageSize,
+      timeBudgetMs: Math.max(250, getRemainingMs(budget.callDeadline)),
+      // Without this the native grep scans every candidate file on a zero-match
+      // query and cannot be interrupted, unlike the rg exec timeout and the Node
+      // walk timeout.
+      enforceTimeBudget: true,
+      ...(summary || contextLines === 0
+        ? {}
+        : { beforeContext: contextLines, afterContext: contextLines }),
+    });
+    if (!page.ok) return { ok: false, reason: `fff grep failed: ${page.error}` };
+    if (page.value.regexFallbackError && query.type === "regex") {
+      return {
+        ok: false,
+        reason: `fff regex engine rejected the pattern (${page.value.regexFallbackError})`,
+      };
+    }
+    if (page.value.nextCursor !== null && page.value.nextCursor !== undefined) {
+      // The bounded page was not enough. Rebuilding the path-sorted,
+      // maxResults-bounded output would require materializing every remaining
+      // page, so this query falls back to `auto` instead of paginating.
+      return {
+        ok: false,
+        reason: `fff grep needs multiple pages (>${boundedPageSize} matches), so auto is used to preserve bounded path-ordered truncation`,
+      };
+    }
+    for (const item of page.value.items) {
+      // The SDK's per-item isBinary flag is unreliable (0.11.0 layout drift) and
+      // dropped real ASCII matches; actual file bytes are validated below.
+      const rel = toPosixPath(item.relativePath);
+      if (singleFileRel !== null && rel !== singleFileRel) continue;
+      if (!passesFilters(rel)) continue;
+      const display = toDisplayFile(rel);
+      displayToAbs.set(display, path.resolve(fffRoot, rel));
+      let lineMap = byFile.get(display);
+      if (!lineMap) {
+        lineMap = new Map<number, SearchLine>();
+        byFile.set(display, lineMap);
       }
-      const page = finder.grep(query.pattern, {
-        mode: query.type === "text" ? "plain" : "regex",
-        smartCase: false,
-        maxFileSize: FFF_MAX_FILE_BYTES,
-        maxMatchesPerFile: matchCapPerFile,
-        pageSize: FFF_GREP_PAGE_SIZE,
-        timeBudgetMs: Math.max(250, getRemainingMs(budget.callDeadline)),
-        // Without this the native grep scans every candidate file on a zero-match
-        // query and cannot be interrupted, unlike the rg exec timeout and the Node
-        // walk timeout; the page loop then continues until the call deadline.
-        enforceTimeBudget: true,
-        ...(cursor !== undefined ? { cursor } : {}),
-        ...(summary || contextLines === 0
-          ? {}
-          : { beforeContext: contextLines, afterContext: contextLines }),
-      });
-      if (!page.ok) return { ok: false, reason: `fff grep failed: ${page.error}` };
-      if (page.value.regexFallbackError && query.type === "regex") {
-        return {
-          ok: false,
-          reason: `fff regex engine rejected the pattern (${page.value.regexFallbackError})`,
-        };
+      const lineNumber = item.lineNumber;
+      if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
+      const lineText = String(item.lineContent ?? "").replace(/\r?\n$/, "");
+      const existing = lineMap.get(lineNumber);
+      if (!existing?.isMatch) {
+        const range = item.matchRanges?.[0];
+        const matchStart = range ? byteOffsetToCharIndex(lineText, range[0]) : undefined;
+        const matchEnd = range
+          ? Math.max(matchStart ?? 0, byteOffsetToCharIndex(lineText, range[1]))
+          : undefined;
+        lineMap.set(lineNumber, {
+          lineNumber,
+          text: lineText,
+          isMatch: true,
+          ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
+        });
       }
-      for (const item of page.value.items) {
-        // The SDK's per-item isBinary flag is unreliable (0.11.0 layout drift) and
-        // dropped real ASCII matches; actual file bytes are validated below.
-        const rel = toPosixPath(item.relativePath);
-        if (singleFileRel !== null && rel !== singleFileRel) continue;
-        if (!passesFilters(rel)) continue;
-        const display = toDisplayFile(rel);
-        displayToAbs.set(display, path.resolve(fffRoot, rel));
-        let lineMap = byFile.get(display);
-        if (!lineMap) {
-          lineMap = new Map<number, SearchLine>();
-          byFile.set(display, lineMap);
-        }
-        const lineNumber = item.lineNumber;
-        if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
-        const lineText = String(item.lineContent ?? "").replace(/\r?\n$/, "");
-        const existing = lineMap.get(lineNumber);
-        if (!existing?.isMatch) {
-          const range = item.matchRanges?.[0];
-          const matchStart = range ? byteOffsetToCharIndex(lineText, range[0]) : undefined;
-          const matchEnd = range
-            ? Math.max(matchStart ?? 0, byteOffsetToCharIndex(lineText, range[1]))
-            : undefined;
-          lineMap.set(lineNumber, {
-            lineNumber,
-            text: lineText,
-            isMatch: true,
-            ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
+      const before = item.contextBefore ?? [];
+      for (let i = 0; i < before.length; i++) {
+        const ln = lineNumber - before.length + i;
+        if (ln >= 1 && !lineMap.has(ln)) {
+          lineMap.set(ln, {
+            lineNumber: ln,
+            text: String(before[i] ?? "").replace(/\r?\n$/, ""),
+            isMatch: false,
           });
         }
-        const before = item.contextBefore ?? [];
-        for (let i = 0; i < before.length; i++) {
-          const ln = lineNumber - before.length + i;
-          if (ln >= 1 && !lineMap.has(ln)) {
-            lineMap.set(ln, {
-              lineNumber: ln,
-              text: String(before[i] ?? "").replace(/\r?\n$/, ""),
-              isMatch: false,
-            });
-          }
-        }
-        const after = item.contextAfter ?? [];
-        for (let i = 0; i < after.length; i++) {
-          const ln = lineNumber + 1 + i;
-          if (!lineMap.has(ln)) {
-            lineMap.set(ln, {
-              lineNumber: ln,
-              text: String(after[i] ?? "").replace(/\r?\n$/, ""),
-              isMatch: false,
-            });
-          }
+      }
+      const after = item.contextAfter ?? [];
+      for (let i = 0; i < after.length; i++) {
+        const ln = lineNumber + 1 + i;
+        if (!lineMap.has(ln)) {
+          lineMap.set(ln, {
+            lineNumber: ln,
+            text: String(after[i] ?? "").replace(/\r?\n$/, ""),
+            isMatch: false,
+          });
         }
       }
-      pages += 1;
-      const next = page.value.nextCursor;
-      if (next === null || next === undefined) break;
-      if (pages >= FFF_GREP_MAX_PAGES) {
-        paginationTruncated = true;
-        break;
-      }
-      cursor = next;
     }
   } catch (err) {
     return { ok: false, reason: `fff grep failed: ${fffErrorMessage(err)}` };
@@ -3550,7 +3550,7 @@ async function runTextOrRegexWithFff(
 
   const files: FileMatches[] = [];
   let totalMatches = 0;
-  let truncated = paginationTruncated;
+  let truncated = false;
   const byPath = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
   if (summary) {

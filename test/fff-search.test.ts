@@ -161,13 +161,28 @@ function makeFinder(basePath) {
         };
       }
       const page = grepSync(basePath, query, options);
-      if (mode === "grep-binary-flag" && page.ok) {
+      if (!page.ok) return page;
+      if (mode === "grep-binary-flag") {
         // Mirrors the SDK 0.11.0 defect: plain text items randomly report isBinary.
         page.value.items = page.value.items.map(function (item) {
           return Object.assign({}, item, { isBinary: true });
         });
       }
-      return page;
+      // Mirror the real SDK's cursor pagination.
+      const pageSize = options.pageSize || 100;
+      const start = options.cursor ? options.cursor.offset : 0;
+      // The real index returns matches in index order, not path order; this mode
+      // proves the fast path never trusts a partial page for path-ordered output.
+      if (mode === "grep-index-order") page.value.items.reverse();
+      const slice = page.value.items.slice(start, start + pageSize);
+      const end = start + slice.length;
+      if (end >= page.value.items.length) {
+        return { ok: true, value: { items: slice, totalMatched: page.value.totalMatched, nextCursor: null } };
+      }
+      return {
+        ok: true,
+        value: { items: slice, totalMatched: page.value.totalMatched, nextCursor: { offset: end } },
+      };
     },
     glob(pattern, opts) {
       const options = opts || {};
@@ -324,6 +339,14 @@ describe("fff search engine", () => {
       "utf8",
     );
     await fs.writeFile(path.join(tmpDir, "docs", "readme.md"), "# Needle docs\n", "utf8");
+    // Isolated single-file root: one bounded page covers it, so single-file
+    // truncation parity is asserted on the fff fast path rather than a fallback.
+    await fs.mkdir(path.join(tmpDir, "solo"), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, "solo", "only.ts"),
+      ['export const needleOne = 1;', 'export const needleTwo = 2;', ""].join("\n"),
+      "utf8",
+    );
     await fs.writeFile(
       path.join(tmpDir, "node_modules", "pkg", "index.ts"),
       ['export const needle = "noise";', ""].join("\n"),
@@ -386,12 +409,15 @@ describe("fff search engine", () => {
             smartCase?: boolean;
             timeBudgetMs?: number;
             enforceTimeBudget?: boolean;
+            pageSize?: number;
           };
         }
       | undefined;
     assert.equal(grepCall?.query, "needle");
     assert.equal(grepCall?.options.mode, "plain");
     assert.equal(grepCall?.options.smartCase, false);
+    // One bounded page sized from the query's own truncation window (40 + 1).
+    assert.equal(grepCall?.options.pageSize, 41);
     // Zero-match native scans must be interruptible at the call deadline.
     assert.equal(grepCall?.options.enforceTimeBudget, true);
     const grepTimeBudget = grepCall?.options.timeBudgetMs;
@@ -441,10 +467,14 @@ describe("fff search engine", () => {
 
     const truncatedInput = {
       cwd: tmpDir,
-      queries: [{ type: "text" as const, pattern: "needle", path: "src/app.ts", maxResults: 1 }],
+      queries: [
+        { type: "text" as const, pattern: "needle", path: "solo/only.ts", maxResults: 1 },
+      ],
     };
     const fffTruncated = await runBatchSearch(truncatedInput);
     const autoTruncated = await autoSearch(truncatedInput);
+    // The complete 2-match page answers directly: same truncation as rg.
+    assert.ok(!fffTruncated.text.includes(FALLBACK_NOTE), fffTruncated.text);
     assert.equal(fffTruncated.text, autoTruncated.text);
     assert.match(fffTruncated.text, /truncated/);
 
@@ -458,6 +488,153 @@ describe("fff search engine", () => {
     assert.ok(!multi.text.includes(".hidden"), multi.text);
     assert.match(multi.text, /src\/app\.ts/);
     assert.match(multi.text, /src\/beta\.ts/);
+  });
+
+  it("fetches one bounded page and falls back to auto when more pages are needed", async () => {
+    // The rg/auto reference picks files in path order and keeps at most
+    // maxResults matches, so a partial page can never reproduce it: the fff
+    // fast path may only answer when the page holds the whole result set.
+    const pagedDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fff-paged-"));
+    try {
+      await fs.writeFile(
+        path.join(pagedDir, "alpha.ts"),
+        ["export const needleA = 1;", "export const needleB = 2;", ""].join("\n"),
+        "utf8",
+      );
+      const zetaLines: string[] = [];
+      for (let i = 0; i < 6; i++) zetaLines.push(`export const needleZ${i} = ${i};`);
+      await fs.writeFile(path.join(pagedDir, "zeta.ts"), `${zetaLines.join("\n")}\n`, "utf8");
+      for (let i = 0; i < 5; i++) {
+        await fs.writeFile(path.join(pagedDir, `file-${i}.md`), `# needle ${i}\n`, "utf8");
+      }
+
+      const contentInput = {
+        cwd: pagedDir,
+        queries: [{ type: "text" as const, pattern: "needle", maxResults: 3 }],
+      };
+      resetFakeState();
+      enableFff();
+      process.env.AGY_FAST_FFF_FAKE = "grep-index-order";
+      try {
+        const fffRes = await runBatchSearch(contentInput);
+        const autoRes = await autoSearch(contentInput);
+        assert.equal(fffRes.isError, false);
+        assert.ok(fffRes.text.includes(FALLBACK_NOTE), fffRes.text);
+        assert.match(fffRes.text, /needs multiple pages/);
+        assert.match(fffRes.text, /preserve bounded path-ordered truncation/);
+        // Exactly the rg/auto result, including path ordering and truncation.
+        assert.equal(
+          fffRes.text.replace(/\n\[note: fff fallback -> auto: [^\]]*\]/g, ""),
+          autoRes.text,
+        );
+        assert.ok(
+          fffRes.text.indexOf("alpha.ts") >= 0 &&
+            fffRes.text.indexOf("alpha.ts") < fffRes.text.indexOf("file-0.md"),
+          fffRes.text,
+        );
+        // rg stops after alpha.ts (2 matches) + file-0.md (1 match) fills maxResults.
+        assert.ok(!fffRes.text.includes("zeta.ts"), fffRes.text);
+
+        const contentCalls = fakeState.calls.filter((call) => call.kind === "grep") as Array<{
+          options: { pageSize?: number; cursor?: unknown };
+        }>;
+        assert.equal(contentCalls.length, 1, "the bounded page is requested exactly once");
+        assert.equal(contentCalls[0]!.options.pageSize, 4, "page covers maxResults + 1");
+        assert.equal(contentCalls[0]!.options.cursor, undefined, "page 2 is never requested");
+
+        // A complete page in index order still renders in path order with the same
+        // per-file truncation as rg (zeta.ts keeps only its first 5 lines here).
+        const completeInput = {
+          cwd: pagedDir,
+          queries: [{ type: "text" as const, pattern: "needle", maxResults: 12 }],
+        };
+        const completeRes = await runBatchSearch(completeInput);
+        const completeAuto = await autoSearch(completeInput);
+        assert.equal(completeRes.isError, false);
+        assert.ok(!completeRes.text.includes(FALLBACK_NOTE), completeRes.text);
+        assert.equal(completeRes.text, completeAuto.text);
+        assert.match(completeRes.text, /truncated/);
+        assert.ok(
+          completeRes.text.indexOf("alpha.ts") < completeRes.text.indexOf("file-0.md") &&
+            completeRes.text.indexOf("file-0.md") < completeRes.text.indexOf("zeta.ts"),
+          completeRes.text,
+        );
+
+        const allContentCalls = fakeState.calls.filter((call) => call.kind === "grep") as Array<{
+          options: { pageSize?: number; cursor?: unknown };
+        }>;
+        assert.deepEqual(
+          allContentCalls.map((call) => call.options.pageSize),
+          [4, 13],
+          "each query issues one page sized from its own maxResults",
+        );
+        assert.ok(
+          allContentCalls.every((call) => call.options.cursor === undefined),
+          "no cursor continuation is ever issued",
+        );
+      } finally {
+        delete process.env.AGY_FAST_FFF_FAKE;
+      }
+
+      const summaryInput = {
+        cwd: pagedDir,
+        queries: [
+          {
+            type: "text" as const,
+            pattern: "needle",
+            outputMode: "files_with_matches" as const,
+            maxResults: 2,
+          },
+        ],
+      };
+      resetFakeState();
+      process.env.AGY_FAST_FFF_FAKE = "grep-index-order";
+      try {
+        const summaryRes = await runBatchSearch(summaryInput);
+        const summaryAuto = await autoSearch(summaryInput);
+        assert.equal(summaryRes.isError, false);
+        assert.ok(summaryRes.text.includes(FALLBACK_NOTE), summaryRes.text);
+        assert.match(summaryRes.text, /needs multiple pages/);
+        assert.equal(
+          summaryRes.text.replace(/\n\[note: fff fallback -> auto: [^\]]*\]/g, ""),
+          summaryAuto.text,
+        );
+        const summaryCalls = fakeState.calls.filter((call) => call.kind === "grep") as Array<{
+          options: { pageSize?: number; cursor?: unknown };
+        }>;
+        assert.equal(summaryCalls.length, 1, "files_with_matches uses the same single page");
+        assert.equal(summaryCalls[0]!.options.pageSize, 3);
+        assert.equal(summaryCalls[0]!.options.cursor, undefined);
+
+        // Same summary mode when the page holds every matched file: the fff path
+        // answers directly and keeps rg's path order.
+        const completeSummaryInput = {
+          cwd: pagedDir,
+          queries: [
+            {
+              type: "text" as const,
+              pattern: "needle",
+              outputMode: "files_with_matches" as const,
+              maxResults: 8,
+            },
+          ],
+        };
+        const completeSummaryRes = await runBatchSearch(completeSummaryInput);
+        const completeSummaryAuto = await autoSearch(completeSummaryInput);
+        assert.equal(completeSummaryRes.isError, false);
+        assert.ok(!completeSummaryRes.text.includes(FALLBACK_NOTE), completeSummaryRes.text);
+        assert.equal(completeSummaryRes.text, completeSummaryAuto.text);
+        assert.ok(
+          completeSummaryRes.text.indexOf("alpha.ts") <
+            completeSummaryRes.text.indexOf("zeta.ts"),
+          completeSummaryRes.text,
+        );
+      } finally {
+        delete process.env.AGY_FAST_FFF_FAKE;
+      }
+    } finally {
+      await fs.rm(pagedDir, { recursive: true, force: true });
+    }
   });
 
   it("keeps text matches that the SDK wrongly flags as isBinary", async () => {
