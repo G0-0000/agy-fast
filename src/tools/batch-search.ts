@@ -3262,6 +3262,8 @@ function wrapCustomFitWithPermNote(
 const FFF_MAX_FILE_BYTES = 2 * 1024 * 1024;
 const FFF_GLOB_PAGE_SIZE = 500;
 const FFF_GLOB_MAX_PAGES = 40;
+/** Hard cap on native content pages fetched for one text/regex query. */
+const FFF_CONTENT_MAX_PAGES = 4;
 const FFF_SCAN_WAIT_TIMEOUT_MS = 15_000;
 
 type FffQueryOutcome<T> = { ok: true; value: T } | { ok: false; reason: string };
@@ -3444,13 +3446,20 @@ async function runTextOrRegexWithFff(
 
   const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
   const matchCapPerFile = summary ? 1 : perFileCap + 1;
-  // One bounded page covers everything the ordered, truncated output can show:
-  // the result never consumes more than `maxResults` matches, and `clampInt`
-  // keeps `maxResults` in 1..200, so the page stays within 2..201 matches.
-  const boundedPageSize = Math.max(1, maxResults + 1);
+  // Native-order pages are fetched one at a time, each sized from the query's own
+  // truncation window (`maxResults + 1`, i.e. 2..201 items), and never materialized
+  // together. A broad unfiltered query stops after the first page because that page
+  // already yields `maxResults` visible results. agy-fast drops page items the fff
+  // index still returns (default-ignored dirs, noise files, glob/type filters), so a
+  // fully filtered page cannot answer the query; only then is `nextCursor` followed,
+  // and never past FFF_CONTENT_MAX_PAGES.
+  const pageSize = Math.max(1, maxResults + 1);
   const byFile = new Map<string, Map<number, SearchLine>>();
   const displayToAbs = new Map<string, string>();
-  const budgetExceeded = !acquired.scanCompleted;
+  let budgetExceeded = !acquired.scanCompleted;
+  let visibleMatches = 0;
+  let morePages = false;
+  let cursor: unknown;
   if (Date.now() >= budget.callDeadline) {
     // The call budget is already spent: report an empty, truncated page instead
     // of starting a native grep that only the SDK could interrupt.
@@ -3460,101 +3469,131 @@ async function runTextOrRegexWithFff(
     };
   }
   try {
-    const page = finder.grep(query.pattern, {
-      mode: query.type === "text" ? "plain" : "regex",
-      smartCase: false,
-      maxFileSize: FFF_MAX_FILE_BYTES,
-      maxMatchesPerFile: matchCapPerFile,
-      pageSize: boundedPageSize,
-      timeBudgetMs: Math.max(250, getRemainingMs(budget.callDeadline)),
-      // Without this the native grep scans every candidate file on a zero-match
-      // query and cannot be interrupted, unlike the rg exec timeout and the Node
-      // walk timeout.
-      enforceTimeBudget: true,
-      ...(summary || contextLines === 0
-        ? {}
-        : { beforeContext: contextLines, afterContext: contextLines }),
-    });
-    if (!page.ok) return { ok: false, reason: `fff grep failed: ${page.error}` };
-    if (page.value.regexFallbackError && query.type === "regex") {
-      return {
-        ok: false,
-        reason: `fff regex engine rejected the pattern (${page.value.regexFallbackError})`,
-      };
-    }
-    if (page.value.nextCursor !== null && page.value.nextCursor !== undefined) {
-      // The bounded page was not enough. Rebuilding the path-sorted,
-      // maxResults-bounded output would require materializing every remaining
-      // page, so this query falls back to `auto` instead of paginating.
-      return {
-        ok: false,
-        reason: `fff grep needs multiple pages (>${boundedPageSize} matches), so auto is used to preserve bounded path-ordered truncation`,
-      };
-    }
-    for (const item of page.value.items) {
-      // The SDK's per-item isBinary flag is unreliable (0.11.0 layout drift) and
-      // dropped real ASCII matches; actual file bytes are validated below.
-      const rel = toPosixPath(item.relativePath);
-      if (singleFileRel !== null && rel !== singleFileRel) continue;
-      if (!passesFilters(rel)) continue;
-      const display = toDisplayFile(rel);
-      displayToAbs.set(display, path.resolve(fffRoot, rel));
-      let lineMap = byFile.get(display);
-      if (!lineMap) {
-        lineMap = new Map<number, SearchLine>();
-        byFile.set(display, lineMap);
+    for (let pageIndex = 0; pageIndex < FFF_CONTENT_MAX_PAGES; pageIndex++) {
+      if (pageIndex > 0 && Date.now() >= budget.callDeadline) {
+        // The budget ran out between pages: keep what the earlier pages proved and
+        // never start a native grep that only the SDK could interrupt.
+        budgetExceeded = true;
+        morePages = true;
+        break;
       }
-      const lineNumber = item.lineNumber;
-      if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
-      const lineText = String(item.lineContent ?? "").replace(/\r?\n$/, "");
-      const existing = lineMap.get(lineNumber);
-      if (!existing?.isMatch) {
-        const range = item.matchRanges?.[0];
-        const matchStart = range ? byteOffsetToCharIndex(lineText, range[0]) : undefined;
-        const matchEnd = range
-          ? Math.max(matchStart ?? 0, byteOffsetToCharIndex(lineText, range[1]))
-          : undefined;
-        lineMap.set(lineNumber, {
-          lineNumber,
-          text: lineText,
-          isMatch: true,
-          ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
-        });
+      const page = finder.grep(query.pattern, {
+        mode: query.type === "text" ? "plain" : "regex",
+        smartCase: false,
+        maxFileSize: FFF_MAX_FILE_BYTES,
+        maxMatchesPerFile: matchCapPerFile,
+        pageSize,
+        timeBudgetMs: Math.max(250, getRemainingMs(budget.callDeadline)),
+        // Without this the native grep scans every candidate file on a zero-match
+        // query and cannot be interrupted, unlike the rg exec timeout and the Node
+        // walk timeout.
+        enforceTimeBudget: true,
+        ...(cursor === undefined ? {} : { cursor }),
+        ...(summary || contextLines === 0
+          ? {}
+          : { beforeContext: contextLines, afterContext: contextLines }),
+      });
+      if (!page.ok) return { ok: false, reason: `fff grep failed: ${page.error}` };
+      if (page.value.regexFallbackError && query.type === "regex") {
+        return {
+          ok: false,
+          reason: `fff regex engine rejected the pattern (${page.value.regexFallbackError})`,
+        };
       }
-      const before = item.contextBefore ?? [];
-      for (let i = 0; i < before.length; i++) {
-        const ln = lineNumber - before.length + i;
-        if (ln >= 1 && !lineMap.has(ln)) {
-          lineMap.set(ln, {
-            lineNumber: ln,
-            text: String(before[i] ?? "").replace(/\r?\n$/, ""),
-            isMatch: false,
+      // fff order is its own relevance/frecency order: the first-appearance Map
+      // insertion order is kept across pages and only the line order inside one
+      // file is normalized.
+      morePages = page.value.nextCursor !== null && page.value.nextCursor !== undefined;
+      for (const item of page.value.items) {
+        // The SDK's per-item isBinary flag is unreliable (0.11.0 layout drift) and
+        // dropped real ASCII matches; actual file bytes are validated below.
+        const rel = toPosixPath(item.relativePath);
+        if (singleFileRel !== null && rel !== singleFileRel) continue;
+        if (!passesFilters(rel)) continue;
+        const display = toDisplayFile(rel);
+        displayToAbs.set(display, path.resolve(fffRoot, rel));
+        let lineMap = byFile.get(display);
+        if (!lineMap) {
+          lineMap = new Map<number, SearchLine>();
+          byFile.set(display, lineMap);
+        }
+        const lineNumber = item.lineNumber;
+        if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
+        const lineText = String(item.lineContent ?? "").replace(/\r?\n$/, "");
+        const existing = lineMap.get(lineNumber);
+        if (!existing?.isMatch) {
+          const range = item.matchRanges?.[0];
+          const matchStart = range ? byteOffsetToCharIndex(lineText, range[0]) : undefined;
+          const matchEnd = range
+            ? Math.max(matchStart ?? 0, byteOffsetToCharIndex(lineText, range[1]))
+            : undefined;
+          lineMap.set(lineNumber, {
+            lineNumber,
+            text: lineText,
+            isMatch: true,
+            ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
           });
+          visibleMatches += 1;
+        }
+        const before = item.contextBefore ?? [];
+        for (let i = 0; i < before.length; i++) {
+          const ln = lineNumber - before.length + i;
+          if (ln >= 1 && !lineMap.has(ln)) {
+            lineMap.set(ln, {
+              lineNumber: ln,
+              text: String(before[i] ?? "").replace(/\r?\n$/, ""),
+              isMatch: false,
+            });
+          }
+        }
+        const after = item.contextAfter ?? [];
+        for (let i = 0; i < after.length; i++) {
+          const ln = lineNumber + 1 + i;
+          if (!lineMap.has(ln)) {
+            lineMap.set(ln, {
+              lineNumber: ln,
+              text: String(after[i] ?? "").replace(/\r?\n$/, ""),
+              isMatch: false,
+            });
+          }
         }
       }
-      const after = item.contextAfter ?? [];
-      for (let i = 0; i < after.length; i++) {
-        const ln = lineNumber + 1 + i;
-        if (!lineMap.has(ln)) {
-          lineMap.set(ln, {
-            lineNumber: ln,
-            text: String(after[i] ?? "").replace(/\r?\n$/, ""),
-            isMatch: false,
-          });
-        }
-      }
+      // Stop as soon as the visible results already fill the request: a broad
+      // unfiltered query needs exactly one page, and only pages consumed by the
+      // agy-fast filters trigger a continuation.
+      if (!morePages) break;
+      if ((summary ? byFile.size : visibleMatches) >= maxResults) break;
+      cursor = page.value.nextCursor;
     }
   } catch (err) {
     return { ok: false, reason: `fff grep failed: ${fffErrorMessage(err)}` };
   }
 
+  if (morePages && !budgetExceeded && (summary ? byFile.size : visibleMatches) < maxResults) {
+    // Every page the budget allowed was consumed by agy-fast filters (ignored dirs,
+    // noise files, glob/type filters) while the index still had more matches, so the
+    // native page cannot answer the query. Returning it would silently report an
+    // empty or underfilled result; let the existing auto fallback run instead.
+    const visibleSummary = summary
+      ? `${byFile.size} of ${maxResults} visible files`
+      : `${visibleMatches} of ${maxResults} visible matches`;
+    return {
+      ok: false,
+      reason:
+        "fff pages were exhausted by agy-fast filtered results: the " +
+        `${FFF_CONTENT_MAX_PAGES}-page budget x ${pageSize} items yielded ` +
+        `${visibleSummary} and more native pages remain`,
+    };
+  }
+
   const files: FileMatches[] = [];
   let totalMatches = 0;
+  const truncatedByPage = morePages || budgetExceeded;
   let truncated = false;
-  const byPath = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
   if (summary) {
-    for (const display of [...byFile.keys()].sort(byPath)) {
+    // Map insertion order = fff's own first-appearance order, kept unsorted.
+    for (const display of byFile.keys()) {
       if (files.length === maxResults) {
         truncated = true;
         break;
@@ -3568,21 +3607,20 @@ async function runTextOrRegexWithFff(
       value: {
         files,
         totalMatches: 0,
-        truncated: truncated || budgetExceeded,
+        truncated: truncated || truncatedByPage,
         ...(budgetExceeded ? { budgetExceeded: true } : {}),
       },
     };
   }
 
-  const orderedFiles = [...byFile.entries()]
-    .map(([file, lines]) => ({ file, count: lines.size }))
-    .sort((a, b) => byPath(a.file, b.file));
-  for (const { file, count } of orderedFiles) {
+  // Iteration order stays fff's native first-appearance order; only the line
+  // order inside one file is normalized.
+  for (const [file, lineMap] of byFile) {
     if (totalMatches >= maxResults) {
       truncated = true;
       break;
     }
-    const lineMap = byFile.get(file)!;
+    const count = lineMap.size;
     const fileCap = isFileTarget ? maxResults : Math.min(count, perFileCap);
     const fileBudget = Math.min(fileCap, maxResults - totalMatches);
     const sortedLines = [...lineMap.values()].sort((a, b) => a.lineNumber - b.lineNumber);
@@ -3599,7 +3637,7 @@ async function runTextOrRegexWithFff(
     value: {
       files,
       totalMatches,
-      truncated: truncated || budgetExceeded,
+      truncated: truncated || truncatedByPage,
       ...(budgetExceeded ? { budgetExceeded: true } : {}),
     },
   };
