@@ -17,8 +17,8 @@ import {
   type ExecResult,
 } from "../utils/exec-utils.js";
 import {
-  acquireFffFinder,
   isFffDisabledForOneShotCli,
+  withFffFinder,
   type FffResult,
   type FffSearchResult,
 } from "../utils/fff-search.js";
@@ -2013,6 +2013,16 @@ interface GlobFallbackPlan {
   emptyMessage: string;
 }
 
+/** Mirrors `globToRegExp`'s normalization so every glob decision sees one spelling. */
+function normalizeGlobPattern(pattern: string): string {
+  return pattern
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\//, "")
+    .replace(/\*{3,}/g, "**")
+    .replace(/(?:\*\*\/)+/g, "**/");
+}
+
 function buildGlobFallbackPlan(pattern: string): GlobFallbackPlan | null {
   // Case 1: Regex alternation (`a|b|c`) accidentally passed to a glob query
   if (!pattern.includes("{") && pattern.includes("|")) {
@@ -2126,7 +2136,9 @@ async function runGlobQuery(
   const pattern = query.pattern.trim() || "**/*";
   const matcher = globToRegExp(pattern);
   const matchesType = fileTypeMatcher(query.fileType);
-  const matchBasename = !pattern.includes("/");
+  // Basename matching follows the normalized spelling (`./readme*` is a basename glob),
+  // so the auto walk and the fff fast path scope slash-less patterns identically.
+  const matchBasename = !normalizeGlobPattern(pattern).includes("/");
   const includeHidden = shouldIncludeHidden(searchRoot, baseCwd, pattern);
 
   if (isFileTarget) {
@@ -3235,6 +3247,8 @@ interface ExecutedQuerySection {
   header: string;
   schemaError?: boolean;
   customFit?: (charBudget: number, byteBudget: number) => string | null;
+  /** Sanitized fff-fallback diagnostic line, re-appended by every fitted branch. */
+  fitNote?: string;
   contentResult?: {
     files: FileMatches[];
     totalMatches: number;
@@ -3268,6 +3282,9 @@ const FFF_SCAN_WAIT_TIMEOUT_MS = 15_000;
 
 type FffQueryOutcome<T> = { ok: true; value: T } | { ok: false; reason: string };
 
+/** SDK timeout/abort/deadline signal: a spent native budget, not a broken SDK. */
+const FFF_TIMEOUT_ERROR_PATTERN = /time[d ]?\s?out|aborted|deadline/i;
+
 function fffErrorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
@@ -3293,14 +3310,6 @@ function isFffExcludedRelPath(relPosix: string): boolean {
   return false;
 }
 
-function fffNoiseBasenameExcluded(basename: string): boolean {
-  return isNoiseExcludedBasename(basename, {
-    excludeLockfiles: true,
-    excludeMinified: true,
-    excludeSourcemaps: true,
-  });
-}
-
 function byteOffsetToCharIndex(text: string, byteOffset: number): number {
   if (byteOffset <= 0) return 0;
   const buf = Buffer.from(text, "utf8");
@@ -3311,12 +3320,20 @@ function byteOffsetToCharIndex(text: string, byteOffset: number): number {
 // the `[encoding: gb18030 (read-only)]` marker and mojibake the line. Validate the
 // whole file (never a head slice, which would miss legacy bytes past the first
 // 8 KiB) and re-run the query on the auto engine whenever a displayed file is not
-// valid UTF-8; fff's 2 MiB maxFileSize bound keeps each read small.
+// valid UTF-8; fff's 2 MiB maxFileSize bound keeps each read small. The checks run
+// under the call deadline with bounded concurrency, so a long display list can
+// never stall the batch with unbounded sequential stat/read awaits.
+const FFF_ENCODING_CHECK_CONCURRENCY = 8;
+
 async function detectFffEncodingMismatch(
   files: FileMatches[],
   displayToAbs: Map<string, string>,
+  budget: QueryBudgetContext,
 ): Promise<string | null> {
-  for (const fm of files) {
+  const checkDeadline = (fm: FileMatches): string =>
+    `could not verify the encoding of ${fm.file} before the call deadline`;
+  const checkOne = async (fm: FileMatches): Promise<string> => {
+    if (Date.now() >= budget.callDeadline) return checkDeadline(fm);
     const abs = displayToAbs.get(fm.file);
     if (!abs) return `could not verify the encoding of ${fm.file}`;
     try {
@@ -3324,19 +3341,56 @@ async function detectFffEncodingMismatch(
       if (stat.size > FFF_MAX_FILE_BYTES) {
         return `${fm.file} is larger than the ${FFF_MAX_FILE_BYTES}-byte fff index limit`;
       }
-      const buf = await fs.readFile(abs);
+      if (Date.now() >= budget.callDeadline) return checkDeadline(fm);
+      // Never pull the whole file into memory and never trust the earlier stat: read
+      // at most one byte past the fff index limit so a file that grew mid-check
+      // still cannot blow up the batch.
+      const limit = Math.min(stat.size, FFF_MAX_FILE_BYTES) + 1;
+      const handle = await fs.open(abs, "r");
+      let buf: Buffer;
+      try {
+        const chunk = Buffer.allocUnsafe(limit);
+        const { bytesRead } = await handle.read(chunk, 0, limit, 0);
+        buf = chunk.subarray(0, bytesRead);
+      } finally {
+        await handle.close();
+      }
+      if (buf.length > FFF_MAX_FILE_BYTES) {
+        return `${fm.file} is larger than the ${FFF_MAX_FILE_BYTES}-byte fff index limit`;
+      }
       if (isLikelyBinary(buf)) return `${fm.file} is a binary file`;
       if (!isUtf8(buf)) return `${fm.file} is not valid UTF-8`;
+      return "";
     } catch {
       return `could not read ${fm.file} to verify its encoding`;
     }
-  }
-  return null;
+  };
+  let next = 0;
+  let issue: string | null = null;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (issue !== null) return;
+      const index = next++;
+      if (index >= files.length) return;
+      const found = await checkOne(files[index]!);
+      if (found && issue === null) issue = found;
+    }
+  };
+  const workerCount = Math.min(FFF_ENCODING_CHECK_CONCURRENCY, files.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return issue;
 }
 
 function fffScanWaitMs(budget: QueryBudgetContext): number {
   return Math.max(1, Math.min(FFF_SCAN_WAIT_TIMEOUT_MS, getRemainingMs(budget.callDeadline)));
 }
+
+// fff 0.11.0 parses inline query tokens: a whitespace-delimited token starting
+// with `*.` (e.g. `*.json`) or ending with `/` (e.g. `test/`) is applied as a
+// file constraint in both plain and regex mode, silently narrowing the result
+// set. `!important` and `git:modified` were verified to stay literal on the same
+// SDK build and are deliberately not gated.
+const FFF_INLINE_CONSTRAINT_RE = /(?:^|\s)(?:\*\.\S*|\S*\/)(?=\s|$)/;
 
 /**
  * Conservative gate: fff may only run a text/regex query when the produced
@@ -3351,6 +3405,9 @@ function getFffContentFallbackReason(
 ): string | null {
   if (query.multiline) return "multiline queries need the line-oriented auto engine";
   if (!query.pattern.trim()) return "blank patterns need the auto engine";
+  if (FFF_INLINE_CONSTRAINT_RE.test(query.pattern)) {
+    return "inline '*.ext' / 'dir/' tokens are parsed as fff file constraints";
+  }
   if (query.outputMode === "count") return 'outputMode "count" is not exposed by the fff index';
   if (query.caseSensitive === false) {
     return "case-insensitive queries are not exposed by the fff index";
@@ -3363,12 +3420,9 @@ function getFffContentFallbackReason(
   if (!useRg && /[^\x00-\x7F]/.test(query.pattern)) {
     return "non-ASCII patterns need the Node decoder when ripgrep is unavailable";
   }
-  if (isFileTarget) {
-    if (fffNoiseBasenameExcluded(path.basename(searchRoot))) {
-      return "explicitly targeted noise files are not indexed by fff";
-    }
-    return null;
-  }
+  // The fff maintainer asked single-file text/regex targets to stay on the auto
+  // engine; per-file semantics on a lone file are already exact there.
+  if (isFileTarget) return "single-file text/regex targets use the auto engine";
   const positiveGlob = query.glob && !query.glob.startsWith("!") ? query.glob : null;
   if (positiveGlob) {
     // The auto content engine un-ignores a default-ignored directory when the
@@ -3386,6 +3440,13 @@ function getFffContentFallbackReason(
   return null;
 }
 
+interface FffContentResult {
+  files: FileMatches[];
+  totalMatches: number;
+  truncated: boolean;
+  budgetExceeded?: boolean;
+}
+
 async function runTextOrRegexWithFff(
   query: SearchQuery,
   searchRoot: string,
@@ -3393,22 +3454,9 @@ async function runTextOrRegexWithFff(
   isFileTarget: boolean,
   useRg: boolean,
   budget: QueryBudgetContext,
-): Promise<
-  FffQueryOutcome<{
-    files: FileMatches[];
-    totalMatches: number;
-    truncated: boolean;
-    budgetExceeded?: boolean;
-    permissionDenied?: boolean;
-  }>
-> {
+): Promise<FffQueryOutcome<FffContentResult>> {
   const fallbackReason = getFffContentFallbackReason(query, searchRoot, baseCwd, isFileTarget, useRg);
   if (fallbackReason) return { ok: false, reason: fallbackReason };
-
-  const fffRoot = isFileTarget ? path.dirname(searchRoot) : searchRoot;
-  const acquired = await acquireFffFinder(fffRoot, fffScanWaitMs(budget));
-  if (!acquired.ok) return { ok: false, reason: acquired.error };
-  const finder = acquired.finder;
 
   const maxResults = clampInt(query.maxResults, 1, 200, 40);
   const contextLines = clampInt(query.contextLines, 0, MAX_CONTEXT_LINES, 0);
@@ -3420,22 +3468,34 @@ async function runTextOrRegexWithFff(
   const globRegex = rawGlob ? globToRegExp(rawGlob) : null;
   const positiveGlob = rawGlob && !globNegated ? rawGlob : null;
   const noiseFlags = resolveNoiseExcludeFlags(positiveGlob, typeGlobs);
-  const rootRel = toPosixPath(path.relative(baseCwd, fffRoot));
-  const useFastPrefix = rootRel === "" || (!rootRel.startsWith("..") && !path.isAbsolute(rootRel));
-  const toDisplayFile = (relPosix: string): string =>
-    useFastPrefix
-      ? rootRel
-        ? `${rootRel}/${relPosix}`
-        : relPosix
-      : relativeFile(baseCwd, path.join(fffRoot, relPosix));
-  const singleFileRel = isFileTarget ? toPosixPath(path.basename(searchRoot)) : null;
-  const passesFilters = (relPosix: string): boolean => {
-    const display = toDisplayFile(relPosix);
-    if (!matchesType(display)) return false;
-    if (!isFileTarget) {
-      if (isFffExcludedRelPath(relPosix)) return false;
-      if (isNoiseExcludedBasename(relPosix.split("/").pop() ?? relPosix, noiseFlags)) return false;
+  // One finder per baseCwd serves every directory target below it: a batch of nested
+  // queries would otherwise create (and LRU-evict) one index per subdirectory. Items
+  // are scoped back to the requested target and display paths stay baseCwd-relative,
+  // exactly as the auto engine reports them. Targets outside baseCwd keep their own
+  // isolated finder rooted at the target itself.
+  const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
+  const insideBaseCwd =
+    rootRel === "" ||
+    (rootRel !== ".." && !rootRel.startsWith("../") && !path.isAbsolute(rootRel));
+  const finderRoot = insideBaseCwd ? baseCwd : searchRoot;
+  const targetRel = insideBaseCwd ? rootRel : "";
+  const scopeToTarget = (relFromFinder: string): { rel: string; display: string } | null => {
+    if (targetRel) {
+      const prefix = `${targetRel}/`;
+      if (!relFromFinder.startsWith(prefix)) return null;
+      return { rel: relFromFinder.slice(prefix.length), display: relFromFinder };
     }
+    return {
+      rel: relFromFinder,
+      display: insideBaseCwd
+        ? relFromFinder
+        : relativeFile(baseCwd, path.join(searchRoot, relFromFinder)),
+    };
+  };
+  const passesFilters = (relPosix: string, display: string): boolean => {
+    if (!matchesType(display)) return false;
+    if (isFffExcludedRelPath(relPosix)) return false;
+    if (isNoiseExcludedBasename(relPosix.split("/").pop() ?? relPosix, noiseFlags)) return false;
     if (!globRegex) return true;
     let matched = globRegex.test(display);
     if (!matched && !rawGlob!.includes("/")) {
@@ -3444,7 +3504,7 @@ async function runTextOrRegexWithFff(
     return globNegated ? !matched : matched;
   };
 
-  const perFileCap = isFileTarget ? maxResults : Math.min(maxResults, 50);
+  const perFileCap = Math.min(maxResults, 50);
   const matchCapPerFile = summary ? 1 : perFileCap + 1;
   // Native-order pages are fetched one at a time, each sized from the query's own
   // truncation window (`maxResults + 1`, i.e. 2..201 items), and never materialized
@@ -3454,193 +3514,257 @@ async function runTextOrRegexWithFff(
   // fully filtered page cannot answer the query; only then is `nextCursor` followed,
   // and never past FFF_CONTENT_MAX_PAGES.
   const pageSize = Math.max(1, maxResults + 1);
-  const byFile = new Map<string, Map<number, SearchLine>>();
-  const displayToAbs = new Map<string, string>();
-  let budgetExceeded = !acquired.scanCompleted;
-  let visibleMatches = 0;
-  let morePages = false;
-  let cursor: unknown;
-  if (Date.now() >= budget.callDeadline) {
-    // The call budget is already spent: report an empty, truncated page instead
-    // of starting a native grep that only the SDK could interrupt.
-    return {
-      ok: true,
-      value: { files: [], totalMatches: 0, truncated: true, budgetExceeded: true },
-    };
-  }
-  try {
-    for (let pageIndex = 0; pageIndex < FFF_CONTENT_MAX_PAGES; pageIndex++) {
-      if (pageIndex > 0 && Date.now() >= budget.callDeadline) {
-        // The budget ran out between pages: keep what the earlier pages proved and
-        // never start a native grep that only the SDK could interrupt.
-        budgetExceeded = true;
-        morePages = true;
-        break;
-      }
-      const page = finder.grep(query.pattern, {
-        mode: query.type === "text" ? "plain" : "regex",
-        smartCase: false,
-        maxFileSize: FFF_MAX_FILE_BYTES,
-        maxMatchesPerFile: matchCapPerFile,
-        pageSize,
-        timeBudgetMs: Math.max(250, getRemainingMs(budget.callDeadline)),
-        // Without this the native grep scans every candidate file on a zero-match
-        // query and cannot be interrupted, unlike the rg exec timeout and the Node
-        // walk timeout.
-        enforceTimeBudget: true,
-        ...(cursor === undefined ? {} : { cursor }),
-        ...(summary || contextLines === 0
-          ? {}
-          : { beforeContext: contextLines, afterContext: contextLines }),
-      });
-      if (!page.ok) return { ok: false, reason: `fff grep failed: ${page.error}` };
-      if (page.value.regexFallbackError && query.type === "regex") {
+
+  const leased = await withFffFinder<FffQueryOutcome<FffContentResult>>(
+    finderRoot,
+    fffScanWaitMs(budget),
+    async (finder, ctx) => {
+      const byFile = new Map<string, Map<number, SearchLine>>();
+      const displayToAbs = new Map<string, string>();
+      const matchesByFile = new Map<string, number>();
+      let budgetExceeded = !ctx.scanCompleted;
+      let visibleMatches = 0;
+      let morePages = false;
+      let lastPageItems = 0;
+      let cursor: unknown;
+      if (Date.now() >= budget.callDeadline) {
+        // The call budget is already spent: report an empty, truncated page instead
+        // of starting a native grep that only the SDK could interrupt.
         return {
-          ok: false,
-          reason: `fff regex engine rejected the pattern (${page.value.regexFallbackError})`,
+          ok: true,
+          value: { files: [], totalMatches: 0, truncated: true, budgetExceeded: true },
         };
       }
-      // fff order is its own relevance/frecency order: the first-appearance Map
-      // insertion order is kept across pages and only the line order inside one
-      // file is normalized.
-      morePages = page.value.nextCursor !== null && page.value.nextCursor !== undefined;
-      for (const item of page.value.items) {
-        // The SDK's per-item isBinary flag is unreliable (0.11.0 layout drift) and
-        // dropped real ASCII matches; actual file bytes are validated below.
-        const rel = toPosixPath(item.relativePath);
-        if (singleFileRel !== null && rel !== singleFileRel) continue;
-        if (!passesFilters(rel)) continue;
-        const display = toDisplayFile(rel);
-        displayToAbs.set(display, path.resolve(fffRoot, rel));
-        let lineMap = byFile.get(display);
-        if (!lineMap) {
-          lineMap = new Map<number, SearchLine>();
-          byFile.set(display, lineMap);
-        }
-        const lineNumber = item.lineNumber;
-        if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
-        const lineText = String(item.lineContent ?? "").replace(/\r?\n$/, "");
-        const existing = lineMap.get(lineNumber);
-        if (!existing?.isMatch) {
-          const range = item.matchRanges?.[0];
-          const matchStart = range ? byteOffsetToCharIndex(lineText, range[0]) : undefined;
-          const matchEnd = range
-            ? Math.max(matchStart ?? 0, byteOffsetToCharIndex(lineText, range[1]))
-            : undefined;
-          lineMap.set(lineNumber, {
-            lineNumber,
-            text: lineText,
-            isMatch: true,
-            ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
+      try {
+        for (let pageIndex = 0; pageIndex < FFF_CONTENT_MAX_PAGES; pageIndex++) {
+          if (pageIndex > 0 && Date.now() >= budget.callDeadline) {
+            // The budget ran out between pages: keep what the earlier pages proved and
+            // never start a native grep that only the SDK could interrupt.
+            budgetExceeded = true;
+            morePages = true;
+            break;
+          }
+          const page = finder.grep(query.pattern, {
+            mode: query.type === "text" ? "plain" : "regex",
+            smartCase: false,
+            maxFileSize: FFF_MAX_FILE_BYTES,
+            maxMatchesPerFile: matchCapPerFile,
+            pageSize,
+            // The SDK treats 0 as unlimited and exposes no separate timeout signal,
+            // so never pass 0: clamp to the remaining call budget and cap one native
+            // call at 5s so a single page cannot swallow the whole batch.
+            timeBudgetMs: Math.max(1, Math.min(5000, getRemainingMs(budget.callDeadline))),
+            // Without this the native grep scans every candidate file on a zero-match
+            // query and cannot be interrupted, unlike the rg exec timeout and the Node
+            // walk timeout.
+            enforceTimeBudget: true,
+            ...(cursor === undefined ? {} : { cursor }),
+            ...(summary || contextLines === 0
+              ? {}
+              : { beforeContext: contextLines, afterContext: contextLines }),
           });
-          visibleMatches += 1;
-        }
-        const before = item.contextBefore ?? [];
-        for (let i = 0; i < before.length; i++) {
-          const ln = lineNumber - before.length + i;
-          if (ln >= 1 && !lineMap.has(ln)) {
-            lineMap.set(ln, {
-              lineNumber: ln,
-              text: String(before[i] ?? "").replace(/\r?\n$/, ""),
-              isMatch: false,
-            });
+          if (!page.ok) {
+            if (FFF_TIMEOUT_ERROR_PATTERN.test(page.error)) {
+              // The native scan hit its wall-clock budget mid-query: the earlier pages
+              // hold real partial results, so report them as truncated instead of
+              // falling back to auto and claiming an exhaustive answer.
+              budgetExceeded = true;
+              morePages = true;
+              break;
+            }
+            return { ok: false, reason: `fff grep failed: ${page.error}` };
           }
-        }
-        const after = item.contextAfter ?? [];
-        for (let i = 0; i < after.length; i++) {
-          const ln = lineNumber + 1 + i;
-          if (!lineMap.has(ln)) {
-            lineMap.set(ln, {
-              lineNumber: ln,
-              text: String(after[i] ?? "").replace(/\r?\n$/, ""),
-              isMatch: false,
-            });
+          if (page.value.regexFallbackError && query.type === "regex") {
+            return {
+              ok: false,
+              reason: `fff regex engine rejected the pattern (${page.value.regexFallbackError})`,
+            };
           }
+          // fff order is its own relevance/frecency order: the first-appearance Map
+          // insertion order is kept across pages and only the line order inside one
+          // file is normalized.
+          morePages = page.value.nextCursor !== null && page.value.nextCursor !== undefined;
+          lastPageItems = page.value.items.length;
+          // The native result carries no timeout flag: a spent call deadline right
+          // after the call means this page may be partial even when nextCursor is null.
+          if (Date.now() >= budget.callDeadline) budgetExceeded = true;
+          for (const item of page.value.items) {
+            // The SDK's per-item isBinary flag is unreliable (0.11.0 layout drift) and
+            // dropped real ASCII matches; actual file bytes are validated below.
+            const scoped = scopeToTarget(toPosixPath(item.relativePath));
+            if (!scoped) continue;
+            const rel = scoped.rel;
+            if (!passesFilters(rel, scoped.display)) continue;
+            const lineNumber = item.lineNumber;
+            if (!Number.isInteger(lineNumber) || lineNumber < 1) continue;
+            const display = scoped.display;
+            displayToAbs.set(display, path.resolve(searchRoot, rel));
+            let lineMap = byFile.get(display);
+            if (!lineMap) {
+              lineMap = new Map<number, SearchLine>();
+              byFile.set(display, lineMap);
+            }
+            const lineText = String(item.lineContent ?? "").replace(/\r?\n$/, "");
+            const existing = lineMap.get(lineNumber);
+            if (!existing?.isMatch) {
+              const range = item.matchRanges?.[0];
+              const matchStart = range ? byteOffsetToCharIndex(lineText, range[0]) : undefined;
+              const matchEnd = range
+                ? Math.max(matchStart ?? 0, byteOffsetToCharIndex(lineText, range[1]))
+                : undefined;
+              lineMap.set(lineNumber, {
+                lineNumber,
+                text: lineText,
+                isMatch: true,
+                ...(matchStart !== undefined ? { matchStart, matchEnd } : {}),
+              });
+              // The renderer keeps at most perFileCap matches per file, so the
+              // pagination decision must not count the perFileCap+1 probe match:
+              // an over-cap file used to fill maxResults on its own and stop one
+              // page too early (maxResults > 50 queries lost a match that way).
+              const fileMatches = matchesByFile.get(display) ?? 0;
+              matchesByFile.set(display, fileMatches + 1);
+              if (fileMatches < perFileCap) visibleMatches += 1;
+            }
+            const before = item.contextBefore ?? [];
+            for (let i = 0; i < before.length; i++) {
+              const ln = lineNumber - before.length + i;
+              if (ln >= 1 && !lineMap.has(ln)) {
+                lineMap.set(ln, {
+                  lineNumber: ln,
+                  text: String(before[i] ?? "").replace(/\r?\n$/, ""),
+                  isMatch: false,
+                });
+              }
+            }
+            const after = item.contextAfter ?? [];
+            for (let i = 0; i < after.length; i++) {
+              const ln = lineNumber + 1 + i;
+              if (!lineMap.has(ln)) {
+                lineMap.set(ln, {
+                  lineNumber: ln,
+                  text: String(after[i] ?? "").replace(/\r?\n$/, ""),
+                  isMatch: false,
+                });
+              }
+            }
+          }
+          // Stop as soon as the visible results already fill the request: a broad
+          // unfiltered query needs exactly one page, and only pages consumed by the
+          // agy-fast filters trigger a continuation.
+          if (!morePages) break;
+          if ((summary ? byFile.size : visibleMatches) >= maxResults) break;
+          cursor = page.value.nextCursor;
         }
+      } catch (err) {
+        const message = fffErrorMessage(err);
+        if (!FFF_TIMEOUT_ERROR_PATTERN.test(message)) {
+          return { ok: false, reason: `fff grep failed: ${message}` };
+        }
+        // The native scan threw instead of returning `ok: false` when its wall-clock
+        // budget ran out: the pages already collected are real partial results, so
+        // report them as truncated instead of falling back to auto.
+        budgetExceeded = true;
+        morePages = true;
       }
-      // Stop as soon as the visible results already fill the request: a broad
-      // unfiltered query needs exactly one page, and only pages consumed by the
-      // agy-fast filters trigger a continuation.
-      if (!morePages) break;
-      if ((summary ? byFile.size : visibleMatches) >= maxResults) break;
-      cursor = page.value.nextCursor;
-    }
-  } catch (err) {
-    return { ok: false, reason: `fff grep failed: ${fffErrorMessage(err)}` };
-  }
 
-  if (morePages && !budgetExceeded && (summary ? byFile.size : visibleMatches) < maxResults) {
-    // Every page the budget allowed was consumed by agy-fast filters (ignored dirs,
-    // noise files, glob/type filters) while the index still had more matches, so the
-    // native page cannot answer the query. Returning it would silently report an
-    // empty or underfilled result; let the existing auto fallback run instead.
-    const visibleSummary = summary
-      ? `${byFile.size} of ${maxResults} visible files`
-      : `${visibleMatches} of ${maxResults} visible matches`;
-    return {
-      ok: false,
-      reason:
-        "fff pages were exhausted by agy-fast filtered results: the " +
-        `${FFF_CONTENT_MAX_PAGES}-page budget x ${pageSize} items yielded ` +
-        `${visibleSummary} and more native pages remain`,
-    };
-  }
+      // Recheck after the final allowed page: a spent deadline means the collected
+      // matches are partial, never an exhaustive result.
+      if (Date.now() >= budget.callDeadline) budgetExceeded = true;
 
-  const files: FileMatches[] = [];
-  let totalMatches = 0;
-  const truncatedByPage = morePages || budgetExceeded;
-  let truncated = false;
-
-  if (summary) {
-    // Map insertion order = fff's own first-appearance order, kept unsorted.
-    for (const display of byFile.keys()) {
-      if (files.length === maxResults) {
-        truncated = true;
-        break;
+      // A page that came back at its full native size was consumed by agy-fast filters
+      // while the native result was still incomplete (more pages remain, or the SDK
+      // ended the cursor on a full page): the collected items cannot answer the query,
+      // so the auto fallback runs. A short page is a genuine end-of-result and is
+      // returned as is, even when it holds only a few matches.
+      if (
+        !budgetExceeded &&
+        (summary ? byFile.size : visibleMatches) < maxResults &&
+        (morePages || lastPageItems >= pageSize)
+      ) {
+        const visibleSummary = summary
+          ? `${byFile.size} of ${maxResults} visible files`
+          : `${visibleMatches} of ${maxResults} visible matches`;
+        return {
+          ok: false,
+          reason:
+            "fff pages were exhausted by agy-fast filtered results: the " +
+            `${FFF_CONTENT_MAX_PAGES}-page budget x ${pageSize} items yielded ` +
+            `${visibleSummary} and more native matches may remain`,
+        };
       }
-      files.push({ file: display, lines: [], count: byFile.get(display)!.size });
-    }
-    const encodingIssue = await detectFffEncodingMismatch(files, displayToAbs);
-    if (encodingIssue) return { ok: false, reason: encodingIssue };
-    return {
-      ok: true,
-      value: {
-        files,
-        totalMatches: 0,
-        truncated: truncated || truncatedByPage,
-        ...(budgetExceeded ? { budgetExceeded: true } : {}),
-      },
-    };
-  }
 
-  // Iteration order stays fff's native first-appearance order; only the line
-  // order inside one file is normalized.
-  for (const [file, lineMap] of byFile) {
-    if (totalMatches >= maxResults) {
-      truncated = true;
-      break;
-    }
-    const count = lineMap.size;
-    const fileCap = isFileTarget ? maxResults : Math.min(count, perFileCap);
-    const fileBudget = Math.min(fileCap, maxResults - totalMatches);
-    const sortedLines = [...lineMap.values()].sort((a, b) => a.lineNumber - b.lineNumber);
-    const keptLines = selectKeptFileLines(sortedLines, fileBudget, contextLines);
-    if (keptLines.truncated) truncated = true;
-    if (keptLines.kept === 0) continue;
-    files.push({ file, lines: keptLines.lines });
-    totalMatches += keptLines.kept;
-  }
-  const encodingIssue = await detectFffEncodingMismatch(files, displayToAbs);
-  if (encodingIssue) return { ok: false, reason: encodingIssue };
-  return {
-    ok: true,
-    value: {
-      files,
-      totalMatches,
-      truncated: truncated || truncatedByPage,
-      ...(budgetExceeded ? { budgetExceeded: true } : {}),
+      const files: FileMatches[] = [];
+      let totalMatches = 0;
+      const truncatedByPage = morePages || budgetExceeded;
+      let truncated = false;
+
+      // fff never indexes .gitignore'd paths, while the auto content engine still
+      // un-ignores a directory an explicit positive glob targets. A zero-result
+      // positive glob is therefore verified through auto instead of reported empty.
+      const zeroGlobMatchReason = (): string =>
+        `fff returned no matches for glob '${positiveGlob}'; verifying with auto because fff omits gitignored paths`;
+
+      if (summary) {
+        // Map insertion order = fff's own first-appearance order, kept unsorted.
+        for (const display of byFile.keys()) {
+          if (files.length === maxResults) {
+            truncated = true;
+            break;
+          }
+          files.push({ file: display, lines: [], count: byFile.get(display)!.size });
+        }
+        if (!budgetExceeded && positiveGlob && files.length === 0) {
+          return { ok: false, reason: zeroGlobMatchReason() };
+        }
+        const encodingIssue = await detectFffEncodingMismatch(files, displayToAbs, budget);
+        if (encodingIssue) return { ok: false, reason: encodingIssue };
+        return {
+          ok: true,
+          value: {
+            files,
+            totalMatches: 0,
+            truncated: truncated || truncatedByPage,
+            ...(budgetExceeded ? { budgetExceeded: true } : {}),
+          },
+        };
+      }
+
+      // Iteration order stays fff's native first-appearance order; only the line
+      // order inside one file is normalized.
+      for (const [file, lineMap] of byFile) {
+        if (totalMatches >= maxResults) {
+          truncated = true;
+          break;
+        }
+        const count = lineMap.size;
+        const fileCap = Math.min(count, perFileCap);
+        const fileBudget = Math.min(fileCap, maxResults - totalMatches);
+        const sortedLines = [...lineMap.values()].sort((a, b) => a.lineNumber - b.lineNumber);
+        const keptLines = selectKeptFileLines(sortedLines, fileBudget, contextLines);
+        if (keptLines.truncated) truncated = true;
+        if (keptLines.kept === 0) continue;
+        files.push({ file, lines: keptLines.lines });
+        totalMatches += keptLines.kept;
+      }
+      if (!budgetExceeded && positiveGlob && totalMatches === 0) {
+        return { ok: false, reason: zeroGlobMatchReason() };
+      }
+      const encodingIssue = await detectFffEncodingMismatch(files, displayToAbs, budget);
+      if (encodingIssue) return { ok: false, reason: encodingIssue };
+      return {
+        ok: true,
+        value: {
+          files,
+          totalMatches,
+          truncated: truncated || truncatedByPage,
+          ...(budgetExceeded ? { budgetExceeded: true } : {}),
+        },
+      };
     },
-  };
+  );
+  if (!leased.ok) return { ok: false, reason: leased.error };
+  return leased.value;
 }
 
 async function runGlobQueryWithFff(
@@ -3664,11 +3788,7 @@ async function runGlobQueryWithFff(
     return { ok: false, reason: `glob '${pattern}' is validated by the auto engine` };
   }
   // Mirror globToRegExp's normalization so fff sees the same pattern the auto matcher uses.
-  const normalizedPattern = pattern
-    .replace(/\\/g, "/")
-    .replace(/^\.\//, "")
-    .replace(/\*{3,}/g, "**")
-    .replace(/(?:\*\*\/)+/g, "**/");
+  const normalizedPattern = normalizeGlobPattern(pattern);
   if (isFileTarget) {
     return { ok: false, reason: "single-file glob targets use the auto engine" };
   }
@@ -3679,70 +3799,120 @@ async function runGlobQueryWithFff(
   if (excludedRoot) return { ok: false, reason: `path segment '${excludedRoot}' is not indexed by fff` };
 
   const maxResults = clampInt(query.maxResults, 1, 300, 80);
-  const acquired = await acquireFffFinder(searchRoot, fffScanWaitMs(budget));
-  if (!acquired.ok) return { ok: false, reason: acquired.error };
-  const finder = acquired.finder;
   const matchesType = fileTypeMatcher(query.fileType);
   // `globMatcher` is the auto engine's own matcher: every fff hit must also pass
   // it, so a glob-semantics difference can never surface a file the auto engine
-  // rejects.
-  const matchBasename = !pattern.includes("/");
+  // rejects. Basename matching follows the normalized spelling, so `./readme*` is a
+  // basename glob on both engines.
+  const matchBasename = !normalizedPattern.includes("/");
   // fff applies npm-glob semantics; the auto engine also matches slash-less
   // patterns against basenames at any depth, so expand them to `**/<pattern>`.
   const fffPattern = normalizedPattern.includes("/") ? normalizedPattern : `**/${normalizedPattern}`;
   const scanLimit = Math.max(maxResults + 1, 2000);
-  const files: string[] = [];
-  let truncated = false;
-  let budgetExceeded = !acquired.scanCompleted;
-  let rawSeen = 0;
-  let totalMatched = Number.POSITIVE_INFINITY;
-  try {
-    for (let pageIndex = 0; pageIndex < FFF_GLOB_MAX_PAGES; pageIndex++) {
-      if (Date.now() >= budget.callDeadline) {
-        truncated = true;
-        budgetExceeded = true;
-        break;
-      }
-      const page = finder.glob(fffPattern, { pageIndex, pageSize: FFF_GLOB_PAGE_SIZE });
-      if (!page.ok) return { ok: false, reason: `fff glob failed: ${page.error}` };
-      totalMatched = page.value.totalMatched;
-      for (const item of page.value.items) {
-        const rel = toPosixPath(item.relativePath);
-        if (isFffExcludedRelPath(rel) || !matchesType(rel)) continue;
-        const base = rel.split("/").pop() ?? rel;
-        if (!globMatcher.test(rel) && !(matchBasename && globMatcher.test(base))) continue;
-        files.push(rel);
-        if (files.length >= scanLimit) {
-          truncated = true;
-          break;
-        }
-      }
-      if (truncated) break;
-      rawSeen += page.value.items.length;
-      if (page.value.items.length < FFF_GLOB_PAGE_SIZE) break;
-      if (rawSeen >= totalMatched) break;
-    }
-  } catch (err) {
-    return { ok: false, reason: `fff glob failed: ${fffErrorMessage(err)}` };
-  }
-  if (files.length === 0) {
+
+  // Same baseCwd finder sharing as content queries: the SDK pattern is scoped to the
+  // target directory and every hit is validated against its target-relative path.
+  const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
+  const insideBaseCwd =
+    rootRel === "" ||
+    (rootRel !== ".." && !rootRel.startsWith("../") && !path.isAbsolute(rootRel));
+  const finderRoot = insideBaseCwd ? baseCwd : searchRoot;
+  const targetRel = insideBaseCwd ? rootRel : "";
+  // A literal backslash is a glob escape to fff, so it belongs with the other
+  // metacharacters that keep the target on the auto walk. On Windows the separator
+  // was already folded into `/` above, so only a POSIX-literal backslash can land here.
+  if (targetRel && /[*?[\]{}()!|\\]/.test(targetRel)) {
     return {
-      ok: true,
-      value: budgetExceeded
-        ? "(no files matched before scan budget reached — narrow 'path' or 'glob')"
-        : "(no files matched)",
+      ok: false,
+      reason: "target path contains glob metacharacters; the auto walk scopes it literally",
     };
   }
-  return {
-    ok: true,
-    value: await formatGlobWalkResult(
-      { files, truncated, timedOut: budgetExceeded, dirsTruncated: false },
-      searchRoot,
-      baseCwd,
-      maxResults,
-      query.sortBy,
-    ),
-  };
+  const scopedPattern = targetRel ? `${targetRel}/${fffPattern}` : fffPattern;
+
+  const leased = await withFffFinder<FffQueryOutcome<string>>(
+    finderRoot,
+    fffScanWaitMs(budget),
+    async (finder, ctx) => {
+      const files: string[] = [];
+      let truncated = false;
+      let budgetExceeded = !ctx.scanCompleted;
+      let rawSeen = 0;
+      let totalMatched = Number.POSITIVE_INFINITY;
+      try {
+        for (let pageIndex = 0; pageIndex < FFF_GLOB_MAX_PAGES; pageIndex++) {
+          if (Date.now() >= budget.callDeadline) {
+            truncated = true;
+            budgetExceeded = true;
+            break;
+          }
+          const page = finder.glob(scopedPattern, { pageIndex, pageSize: FFF_GLOB_PAGE_SIZE });
+          if (!page.ok) return { ok: false, reason: `fff glob failed: ${page.error}` };
+          totalMatched = page.value.totalMatched;
+          for (const item of page.value.items) {
+            const relFromFinder = toPosixPath(item.relativePath);
+            let rel = relFromFinder;
+            if (targetRel) {
+              const prefix = `${targetRel}/`;
+              if (!relFromFinder.startsWith(prefix)) continue;
+              rel = relFromFinder.slice(prefix.length);
+            }
+            if (isFffExcludedRelPath(rel) || !matchesType(rel)) continue;
+            const base = rel.split("/").pop() ?? rel;
+            if (!globMatcher.test(rel) && !(matchBasename && globMatcher.test(base))) continue;
+            files.push(rel);
+            if (files.length >= scanLimit) {
+              truncated = true;
+              break;
+            }
+          }
+          if (truncated) break;
+          rawSeen += page.value.items.length;
+          if (page.value.items.length < FFF_GLOB_PAGE_SIZE) break;
+          if (rawSeen >= totalMatched) break;
+        }
+      } catch (err) {
+        return { ok: false, reason: `fff glob failed: ${fffErrorMessage(err)}` };
+      }
+      if (files.length === 0) {
+        if (budgetExceeded) {
+          return {
+            ok: true,
+            value: "(no files matched before scan budget reached — narrow 'path' or 'glob')",
+          };
+        }
+        // fff never indexes .gitignore'd paths, so a zero result may hide an explicit
+        // positive glob that the auto walk un-ignores. Verify through auto instead of
+        // reporting "(no files matched)".
+        return {
+          ok: false,
+          reason: `fff glob '${pattern}' returned no files; verifying with the auto walk (it also checks .gitignore'd targets)`,
+        };
+      }
+      // After the 40-page budget an incomplete set must never look complete: an
+      // under-filled set falls back to auto, and a full scan-limit set is truncated.
+      if (!truncated && !budgetExceeded && Number.isFinite(totalMatched) && rawSeen < totalMatched) {
+        if (files.length < scanLimit) {
+          return {
+            ok: false,
+            reason: "fff glob pages were exhausted before the result set was complete (40-page budget)",
+          };
+        }
+        truncated = true;
+      }
+      return {
+        ok: true,
+        value: await formatGlobWalkResult(
+          { files, truncated, timedOut: budgetExceeded, dirsTruncated: false },
+          searchRoot,
+          baseCwd,
+          maxResults,
+          query.sortBy,
+        ),
+      };
+    },
+  );
+  if (!leased.ok) return { ok: false, reason: leased.error };
+  return leased.value;
 }
 
 async function runFuzzyQueryWithFff(
@@ -3755,6 +3925,11 @@ async function runFuzzyQueryWithFff(
   const pattern = query.pattern.trim();
   if (!pattern) return { ok: false, reason: "blank fuzzy patterns are handled by the auto engine" };
   if (isFileTarget) return { ok: false, reason: "single-file fuzzy targets use the auto engine" };
+  // fileSearch ranks a single page inside the index root; a subdirectory target would
+  // need the whole baseCwd page plus post-filtering that cannot refill it, so the
+  // target stays on the auto engine (outside-base targets included).
+  const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
+  if (rootRel !== "") return { ok: false, reason: "subdirectory fuzzy targets use the auto engine" };
   if (query.glob) return { ok: false, reason: "glob-filtered fuzzy queries use the auto engine" };
   // fileSearch returns one page of ranked paths, so type filtering after the page
   // under-fills against auto's filter-then-rank order; stay on the auto engine.
@@ -3762,39 +3937,54 @@ async function runFuzzyQueryWithFff(
   if (shouldIncludeHidden(searchRoot, baseCwd, pattern)) {
     return { ok: false, reason: "hidden paths are not searched by the fff index" };
   }
-  const excludedRoot = findFffExcludedSegment(toPosixPath(path.relative(baseCwd, searchRoot)));
-  if (excludedRoot) return { ok: false, reason: `path segment '${excludedRoot}' is not indexed by fff` };
 
   const maxResults = clampInt(query.maxResults, 1, 200, 30);
-  const acquired = await acquireFffFinder(searchRoot, fffScanWaitMs(budget));
-  if (!acquired.ok) return { ok: false, reason: acquired.error };
-  let result: FffResult<FffSearchResult>;
-  try {
-    result = acquired.finder.fileSearch(pattern.replace(/\\/g, "/"), { pageSize: maxResults });
-  } catch (err) {
-    return { ok: false, reason: `fff fileSearch failed: ${fffErrorMessage(err)}` };
-  }
-  if (!result.ok) return { ok: false, reason: `fff fileSearch failed: ${result.error}` };
-  const rootRel = toPosixPath(path.relative(baseCwd, searchRoot));
-  const prefix = rootRel && rootRel !== "." ? `${rootRel}/` : "";
-  const candidates = result.value.items
-    .map((item) => `${prefix}${toPosixPath(item.relativePath)}`)
-    .filter((rel) => !isFffExcludedRelPath(rel));
-  const shown = candidates.slice(0, maxResults);
-  if (shown.length === 0) {
-    return {
-      ok: true,
-      value: acquired.scanCompleted
-        ? "(no files matched)"
-        : "(no files matched before scan budget reached — narrow 'path')",
-    };
-  }
-  const budgetNote = acquired.scanCompleted ? "" : "; scan budget reached — narrow 'path'";
-  const truncated = result.value.totalMatched > shown.length || !acquired.scanCompleted;
-  const footer = truncated
-    ? `\n... [truncated; showing ${shown.length} files${budgetNote}]`
-    : "";
-  return { ok: true, value: shown.join("\n") + footer };
+
+  const leased = await withFffFinder<FffQueryOutcome<string>>(
+    searchRoot,
+    fffScanWaitMs(budget),
+    (finder, ctx) => {
+      let result: FffResult<FffSearchResult>;
+      try {
+        result = finder.fileSearch(pattern.replace(/\\/g, "/"), { pageSize: maxResults });
+      } catch (err) {
+        return { ok: false, reason: `fff fileSearch failed: ${fffErrorMessage(err)}` };
+      }
+      if (!result.ok) return { ok: false, reason: `fff fileSearch failed: ${result.error}` };
+      const rootRelName = toPosixPath(path.relative(baseCwd, searchRoot));
+      const prefix = rootRelName && rootRelName !== "." ? `${rootRelName}/` : "";
+      const candidates = result.value.items
+        .map((item) => `${prefix}${toPosixPath(item.relativePath)}`)
+        .filter((rel) => !isFffExcludedRelPath(rel));
+      // The page is sized to maxResults, so a page item dropped by the agy-fast path
+      // filters can never be refilled from a later page: fall back to auto instead of
+      // answering with a silently underfilled ranking.
+      const filteredOut = result.value.items.length - candidates.length;
+      const shown = candidates.slice(0, maxResults);
+      if (filteredOut > 0 && shown.length < maxResults) {
+        return {
+          ok: false,
+          reason: `fff fileSearch page lost ${filteredOut} default-ignored path(s); the auto ranking refills the page`,
+        };
+      }
+      if (shown.length === 0) {
+        return {
+          ok: true,
+          value: ctx.scanCompleted
+            ? "(no files matched)"
+            : "(no files matched before scan budget reached — narrow 'path')",
+        };
+      }
+      const budgetNote = ctx.scanCompleted ? "" : "; scan budget reached — narrow 'path'";
+      const truncated = result.value.totalMatched > shown.length || !ctx.scanCompleted;
+      const footer = truncated
+        ? `\n... [truncated; showing ${shown.length} files${budgetNote}]`
+        : "";
+      return { ok: true, value: shown.join("\n") + footer };
+    },
+  );
+  if (!leased.ok) return { ok: false, reason: leased.error };
+  return leased.value;
 }
 
 async function executeSingleQuery(
@@ -3828,8 +4018,21 @@ async function executeSingleQuery(
   const effectivePath = pathStr || cwdStr || undefined;
   const header = `## Query ${index + 1} [${query.type}] ${query.pattern}${effectivePath ? ` (in ${effectivePath})` : ""}`;
   let fallbackNote: string | null = null;
-  const noteSuffix = (): string =>
-    fallbackNote ? `\n[note: fff fallback -> auto: ${fallbackNote}]` : "";
+  // One short line per fallback: a raw SDK error can carry newlines and whole module
+  // paths, which would let a single note eat the shared output budget. The whole note
+  // line stays at ~160 characters.
+  const FFF_NOTE_PREFIX = "[note: fff fallback -> auto: ";
+  const noteSuffix = (): string => {
+    if (!fallbackNote) return "";
+    const oneLine = fallbackNote.replace(/\s+/g, " ").trim();
+    if (!oneLine) return "";
+    const maxMessage = 160 - FFF_NOTE_PREFIX.length - 1;
+    const message =
+      oneLine.length > maxMessage ? oneLine.slice(0, maxMessage) : oneLine;
+    return `\n${FFF_NOTE_PREFIX}${message}]`;
+  };
+  const noteFit = (): { fitNote?: string } =>
+    fallbackNote ? { fitNote: noteSuffix() } : {};
   try {
     if (!query.pattern || typeof query.pattern !== "string") {
       throw new QuerySchemaError(
@@ -3959,7 +4162,7 @@ async function executeSingleQuery(
         fallbackNote = fffGlob.reason;
       }
       const out = await runGlobQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget);
-      return { header, text: `${header}\n${out}${noteSuffix()}` };
+      return { header, text: `${header}\n${out}${noteSuffix()}`, ...noteFit() };
     }
 
     if (query.type === "fuzzy") {
@@ -3977,10 +4180,20 @@ async function executeSingleQuery(
         fallbackNote = fffFuzzy.reason;
       }
       const out = await runFuzzyQuery(query, searchRoot, baseCwd, targetStat.isFile(), budget);
-      return { header, text: `${header}\n${out}${noteSuffix()}` };
+      return { header, text: `${header}\n${out}${noteSuffix()}`, ...noteFit() };
     }
 
-    const runContentSearch = async (q: SearchQuery, root: string, allowFff = true) => {
+    const runContentSearch = async (
+      q: SearchQuery,
+      root: string,
+      allowFff = true,
+    ): Promise<{
+      files: FileMatches[];
+      totalMatches: number;
+      truncated: boolean;
+      budgetExceeded?: boolean;
+      permissionDenied?: boolean;
+    }> => {
       if (engine === "fff" && allowFff) {
         const fffRes = await runTextOrRegexWithFff(
           q,
@@ -4110,7 +4323,7 @@ async function executeSingleQuery(
         const footer = res.truncated && res.files.length > 0
           ? `\n... [truncated; showing ${res.files.length} files${budgetNote}]`
           : "";
-        return { header, text: `${header}\n${body}${footer}${permNote}${noteSuffix()}` };
+        return { header, text: `${header}\n${body}${footer}${permNote}${noteSuffix()}`, ...noteFit() };
       }
       if (query.enclosing) {
         const sec = await buildEnclosingSection({
@@ -4135,6 +4348,7 @@ async function executeSingleQuery(
           header,
           text: `${sec.text}${permNote}${noteSuffix()}`,
           customFit: wrapCustomFitWithPermNote(sec.customFit, permNote),
+          ...noteFit(),
         };
       }
       if (isSymbol) {
@@ -4165,6 +4379,7 @@ async function executeSingleQuery(
       return {
         header,
         text,
+        ...noteFit(),
         contentResult:
           res.files.length > 0
             ? {
@@ -4305,7 +4520,8 @@ export async function runBatchSearch(
       q.type === "related",
   );
   const engineMode = parseSearchEngineMode(process.env.AGY_FAST_SEARCH_ENGINE);
-  const useFff = engineMode === "fff" && !isFffDisabledForOneShotCli();
+  const useFff =
+    engineMode === "fff" && !isFffDisabledForOneShotCli() && !options.forceNodeFallback;
   const useRg =
     engineMode !== "node" &&
     needsTextSearch &&
@@ -4413,8 +4629,18 @@ export async function runBatchSearch(
         if (rawCharLens[idx]! <= charBudget && rawByteLens[idx]! <= byteBudget) {
           return ex.text;
         }
+        // The fff fallback diagnostic is one short sanitized line and must survive every
+        // fitted branch under the shared output cap.
+        const note = ex.fitNote ?? "";
+        const noteChars = note.length;
+        const noteBytes = Buffer.byteLength(note, "utf8");
+        const hasRoomForNote = charBudget > noteChars && byteBudget > noteBytes;
+        const fittedChars = hasRoomForNote ? charBudget - noteChars : charBudget;
+        const fittedBytes = hasRoomForNote ? byteBudget - noteBytes : byteBudget;
         if (ex.customFit) {
-          return ex.customFit(charBudget, byteBudget) ?? ex.text;
+          const fitted = ex.customFit(fittedChars, fittedBytes);
+          if (fitted === null) return ex.text;
+          return hasRoomForNote ? `${fitted}${note}` : fitted;
         }
         if (!ex.contentResult) {
           return ex.text;
@@ -4422,7 +4648,7 @@ export async function runBatchSearch(
         const permNote = ex.contentResult.permissionDenied ? PERMISSION_DENIED_WARNING : "";
         const permNoteBytes = permNote ? Buffer.byteLength(permNote, "utf8") : 0;
         const reservePerm = Boolean(
-          permNote && charBudget > permNote.length && byteBudget > permNoteBytes,
+          permNote && fittedChars > permNote.length && fittedBytes > permNoteBytes,
         );
         const budgeted = formatBudgetedContentSection({
           header: ex.header,
@@ -4430,10 +4656,11 @@ export async function runBatchSearch(
           totalMatches: ex.contentResult.totalMatches,
           maxResultsTruncated: ex.contentResult.truncated,
           contextLines: ex.contentResult.contextLines,
-          charBudget: reservePerm ? charBudget - permNote.length : charBudget,
-          byteBudget: reservePerm ? byteBudget - permNoteBytes : byteBudget,
+          charBudget: reservePerm ? fittedChars - permNote.length : fittedChars,
+          byteBudget: reservePerm ? fittedBytes - permNoteBytes : fittedBytes,
         });
-        if (budgeted !== null) return reservePerm ? `${budgeted}${permNote}` : budgeted;
+        const suffix = `${reservePerm ? permNote : ""}${hasRoomForNote ? note : ""}`;
+        if (budgeted !== null) return `${budgeted}${suffix}`;
         if (ex.contentResult.contextLines > 0) {
           const matchOnlyFiles: FileMatches[] = ex.contentResult.files
             .map((fm) => ({
@@ -4446,7 +4673,7 @@ export async function runBatchSearch(
               matchOnlyFiles,
               ex.contentResult.totalMatches,
               ex.contentResult.truncated,
-            )}${permNote}`;
+            )}${suffix}`;
           }
         }
         return ex.text;

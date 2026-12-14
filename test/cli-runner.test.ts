@@ -1,7 +1,7 @@
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { promises as fs } from "node:fs";
+import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
@@ -11,11 +11,12 @@ const MCP_SERVER_SCRIPT = path.resolve(process.cwd(), "dist", "mcp-server.mjs");
 
 function runCliSubprocess(
   args: string[],
-  options: { cwd: string; stdin?: string; closeStdin?: boolean },
+  options: { cwd: string; stdin?: string; closeStdin?: boolean; env?: NodeJS.ProcessEnv },
 ): Promise<{ code: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, [MCP_SERVER_SCRIPT, "--cli", ...args], {
       cwd: options.cwd,
+      env: options.env ?? process.env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -1838,5 +1839,39 @@ describe("agy-fast --cli direct runner", () => {
       { cwd: symDir, stdin: Object.assign(new PassThrough(), { isTTY: true }), stdout: out3, stderr: err3 },
     );
     assert.equal(codeFoundSym, 0);
+  });
+
+  it("never imports the fff SDK for a one-shot --cli search and still returns matches", async () => {
+    const sentinel = path.join(tmpDir, "fff-imported.sentinel");
+    const fakeModule = path.join(tmpDir, "cli-fake-fff.mjs");
+    await fs.rm(sentinel, { force: true });
+    // Importing the module proves the SDK path was taken: the marker file would exist.
+    await fs.writeFile(
+      fakeModule,
+      [
+        'import { writeFileSync } from "node:fs";',
+        `writeFileSync(${JSON.stringify(sentinel)}, "imported");`,
+        'export const FileFinder = { create() { return { ok: false, error: "fake" }; } };',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    try {
+      const res = await runCliSubprocess(["search", "--text", "return a", "--path", "src"], {
+        cwd: tmpDir,
+        env: {
+          ...process.env,
+          AGY_FAST_SEARCH_ENGINE: "fff",
+          AGY_FAST_FFF_MODULE: fakeModule,
+        },
+      });
+      assert.equal(res.code, 0, res.stderr);
+      assert.match(res.stdout, /src\/math\.ts/);
+      assert.match(res.stdout, /return a \* b/);
+      assert.doesNotMatch(res.stdout, /fff fallback/);
+      assert.equal(existsSync(sentinel), false, "--cli must never import the fff SDK");
+    } finally {
+      await fs.rm(fakeModule, { force: true });
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { promises as fs, type Stats } from "node:fs";
 import path from "node:path";
 import type { SymbolEntry } from "../tools/outliners/types.js";
+import { invalidateFffRootsForPaths } from "./fff-search.js";
 import { walkFiles, type TextFileEncoding } from "./fs-utils.js";
 
 export const OUTLINE_CACHE_MAX_ENTRIES = 256;
@@ -181,6 +182,9 @@ export function invalidateCachesAfterWrite(
   writtenAbsPaths: readonly string[],
   createdAny: boolean,
 ): void {
+  // fff indexes are content snapshots too: retire affected roots so the queries
+  // that follow a write fall back to `auto` instead of reading a stale index.
+  invalidateFffRootsForPaths(writtenAbsPaths);
   for (const p of writtenAbsPaths) {
     invalidateCachedOutline(p);
     if (createdAny || isIgnoreConfigBasename(p)) {

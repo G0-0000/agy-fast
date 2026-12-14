@@ -6,8 +6,8 @@ import {
 } from "./mcp-server-core.js";
 import { terminateActiveChildren } from "./utils/exec-utils.js";
 import {
-  destroyAllFffFinders,
   disableFffForOneShotCli,
+  shutdownFffFinders,
 } from "./utils/fff-search.js";
 
 export {
@@ -59,7 +59,7 @@ function main(): void {
   });
   let flushing = false;
   const exitImmediately = () => {
-    destroyAllFffFinders();
+    shutdownFffFinders();
     terminateActiveChildren();
     process.exit(0);
   };

@@ -1,5 +1,7 @@
+import { existsSync, promises as fs } from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 /**
  * Lifecycle and dynamic-loading helpers for the experimental fff search engine.
@@ -87,15 +89,21 @@ interface FffSdk {
   FileFinder: {
     create(options: { basePath: string; aiMode?: boolean }): FffResult<FffFinder>;
   };
+  closeLibrary?: () => void;
 }
 
-export type FffAcquireResult =
-  | { ok: true; finder: FffFinder; root: string; scanCompleted: boolean }
-  | { ok: false; error: string };
+/** Handed to `withFffFinder` callbacks: normalized root plus warmup snapshot. */
+export interface FffFinderLeaseContext {
+  root: string;
+  /** `false` when the filename scan was still running at hand-out time. */
+  scanCompleted: boolean;
+}
 
 const DEFAULT_FFF_MODULE = "@ff-labs/fff-node";
 const MAX_CACHED_FINDERS = 3;
 const INDEX_READY_TIMEOUT_MS = 15_000;
+/** Queries fall back to `auto` for this long after a write under their root. */
+export const FFF_WRITE_DIRTY_MS = 500;
 
 // One-shot `--cli` runs must not keep an indexing watcher alive after the CLI
 // result is printed. The flag is process-local and never touches
@@ -119,9 +127,45 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+const requireFromHere = createRequire(import.meta.url);
+const URL_SCHEME = /^([A-Za-z][A-Za-z0-9+.-]*):/;
+
+let moduleAnchor: string | null = null;
+
+/**
+ * Directory of the nearest `package.json` above this module. Relative
+ * `AGY_FAST_FFF_MODULE` paths resolve against it, so `src/utils` (dev) and the
+ * `dist/mcp-server.mjs` bundle share the plugin root instead of depending on
+ * the host-chosen `process.cwd()`.
+ */
+function fffModuleAnchor(): string {
+  if (moduleAnchor !== null) return moduleAnchor;
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  let dir = moduleDir;
+  for (;;) {
+    if (existsSync(path.join(dir, "package.json"))) {
+      moduleAnchor = dir;
+      return dir;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      moduleAnchor = moduleDir;
+      return moduleDir;
+    }
+    dir = parent;
+  }
+}
+
 function toImportSpecifier(specifier: string): string {
-  // Absolute/relative filesystem paths become file URLs. Checked before the URL
-  // scheme test so a Windows drive letter (`C:\ffi\fff.mjs`) is not read as a URL.
+  // A `file:` URL is already a valid import target.
+  if (/^file:/i.test(specifier)) return specifier;
+
+  const scheme = URL_SCHEME.exec(specifier)?.[1];
+  // Single-letter schemes are Windows drive letters (`C:\ffi\fff.mjs`), not URLs.
+  if (scheme && scheme.length >= 2) {
+    throw new Error(`unsupported fff module URL scheme '${scheme.toLowerCase()}:'`);
+  }
+
   if (
     path.isAbsolute(specifier) ||
     specifier.startsWith("./") ||
@@ -129,14 +173,37 @@ function toImportSpecifier(specifier: string): string {
     specifier.startsWith(".\\") ||
     specifier.startsWith("..\\")
   ) {
-    return pathToFileURL(path.resolve(specifier)).href;
+    const absolute = path.isAbsolute(specifier)
+      ? specifier
+      : path.resolve(fffModuleAnchor(), specifier);
+    let resolved = absolute;
+    try {
+      // Directories resolve through their package.json (`main`/`exports`);
+      // explicit files come back unchanged.
+      resolved = requireFromHere.resolve(absolute);
+    } catch {
+      // Let import() report the missing path with its own error text.
+    }
+    return pathToFileURL(resolved).href;
   }
+
+  // Bare package name (e.g. `@ff-labs/fff-node`): normal Node ESM resolution.
   return specifier;
 }
 
 // Failed loads are cached per specifier so a missing or misconfigured SDK is
-// imported at most once per process instead of retried on every query.
+// imported at most once per process instead of retried on every query. Fixing
+// the module on disk therefore requires a new process (or a new specifier).
 const sdkLoads = new Map<string, Promise<FffSdk>>();
+// Distinct `closeLibrary` implementations of successfully loaded SDKs; shutdown
+// closes each one at most once.
+const loadedCloseFunctions = new Set<() => void>();
+
+interface FffModuleNamespace {
+  FileFinder?: { create?: unknown };
+  closeLibrary?: unknown;
+  default?: { FileFinder?: { create?: unknown }; closeLibrary?: unknown };
+}
 
 async function loadFffSdk(specifier: string): Promise<FffSdk> {
   let load = sdkLoads.get(specifier);
@@ -148,11 +215,20 @@ async function loadFffSdk(specifier: string): Promise<FffSdk> {
       } catch (err) {
         throw new Error(`cannot import '${specifier}': ${errorMessage(err)}`);
       }
-      const finder = (mod as { FileFinder?: { create?: unknown } } | null)?.FileFinder;
-      if (!finder || typeof finder.create !== "function") {
+      // CJS packages (`module.exports`/`export =`) surface FileFinder under `default`.
+      const ns = (mod ?? {}) as FffModuleNamespace;
+      const fileFinder = ns.FileFinder ?? ns.default?.FileFinder;
+      if (!fileFinder || typeof fileFinder.create !== "function") {
         throw new Error(`module '${specifier}' does not export FileFinder.create()`);
       }
-      return mod as FffSdk;
+      const sdk: FffSdk = { FileFinder: fileFinder as FffSdk["FileFinder"] };
+      const closeLibrary = ns.closeLibrary ?? ns.default?.closeLibrary;
+      if (typeof closeLibrary === "function") {
+        const close = closeLibrary as () => void;
+        sdk.closeLibrary = close;
+        loadedCloseFunctions.add(close);
+      }
+      return sdk;
     })();
     sdkLoads.set(specifier, load);
   }
@@ -161,16 +237,41 @@ async function loadFffSdk(specifier: string): Promise<FffSdk> {
 
 interface FinderEntry {
   root: string;
+  realRoot: string | null;
   finder: FffFinder;
+  /** Number of scoped leases currently holding this finder. */
+  inUse: number;
+  /** Removed from the cache; destroyed when the last lease releases. */
+  retired: boolean;
 }
+
+interface PendingCreation {
+  waiters: number;
+  promise: Promise<FffLeaseAcquisition>;
+  /** Set synchronously when the finder is cached, before the promise resolves. */
+  entry?: FinderEntry;
+}
+
+type FffLeaseAcquisition =
+  | { ok: true; entry: FinderEntry }
+  | { ok: false; error: string };
 
 // Map iteration order doubles as the LRU order (least recently used first).
 const finderCache = new Map<string, FinderEntry>();
-const pendingCreations = new Map<string, Promise<FffAcquireResult>>();
+// Retired finders still on lease: destroyed on the final release, never earlier.
+const retiring = new Set<FinderEntry>();
+const pendingCreations = new Map<string, PendingCreation>();
+// Roots written since their finder was cached: queries fall back to auto until expiry.
+const dirtyRoots = new Map<string, number>();
+// Per-root write generation; guards creations that started before a write.
+const rootWriteEpoch = new Map<string, number>();
 let cacheGeneration = 0;
 
 export function normalizeFffRoot(rootDir: string): string {
-  return path.normalize(path.resolve(rootDir));
+  const resolved = path.normalize(path.resolve(rootDir));
+  // Windows paths are case-insensitive: one spelling per root keeps the LRU and
+  // the dirty bookkeeping from splitting one directory into several entries.
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
 }
 
 function destroyFinder(finder: FffFinder): void {
@@ -189,45 +290,124 @@ function scanInProgress(finder: FffFinder): boolean {
   }
 }
 
+function isPathUnderRoot(normTarget: string, normRoot: string): boolean {
+  return (
+    normTarget === normRoot ||
+    normTarget.startsWith(normRoot.endsWith(path.sep) ? normRoot : `${normRoot}${path.sep}`)
+  );
+}
+
+function dirtyReason(root: string): string {
+  return `fff index for '${root}' is refreshing after a recent write; using auto`;
+}
+
+function retireEntry(root: string, entry: FinderEntry): void {
+  finderCache.delete(root);
+  if (entry.inUse === 0) {
+    destroyFinder(entry.finder);
+    return;
+  }
+  entry.retired = true;
+  retiring.add(entry);
+}
+
+function releaseLease(entry: FinderEntry): void {
+  if (entry.inUse > 0) entry.inUse -= 1;
+  if (entry.retired && entry.inUse === 0) {
+    destroyFinder(entry.finder);
+    retiring.delete(entry);
+  }
+}
+
 function evictLeastRecentlyUsed(): void {
   while (finderCache.size >= MAX_CACHED_FINDERS) {
     const oldestKey = finderCache.keys().next().value as string | undefined;
     if (oldestKey === undefined) return;
     const evicted = finderCache.get(oldestKey);
-    finderCache.delete(oldestKey);
-    if (evicted) destroyFinder(evicted.finder);
+    if (!evicted) {
+      finderCache.delete(oldestKey);
+      continue;
+    }
+    // A leased finder is retired, not destroyed: the query holding it keeps a
+    // live native object and the destroy happens on its final release.
+    retireEntry(oldestKey, evicted);
   }
 }
 
-/**
- * Returns a cached FileFinder for `rootDir`, coalescing concurrent creations for
- * the same normalized root so the directory index is built exactly once. Only a
- * finder whose index finished warming up is ever cached or handed out.
- */
-export async function acquireFffFinder(
-  rootDir: string,
-  waitForReadyMs: number,
-): Promise<FffAcquireResult> {
-  const root = normalizeFffRoot(rootDir);
+function acquireLease(root: string, waitForReadyMs: number): Promise<FffLeaseAcquisition> {
   const cached = finderCache.get(root);
   if (cached) {
     if (!cached.finder.isDestroyed) {
+      cached.inUse += 1;
       finderCache.delete(root);
       finderCache.set(root, cached);
-      return { ok: true, finder: cached.finder, root, scanCompleted: !scanInProgress(cached.finder) };
+      return Promise.resolve({ ok: true, entry: cached });
     }
     finderCache.delete(root);
   }
   const pending = pendingCreations.get(root);
-  if (pending) return pending;
+  if (pending) {
+    const pendingEntry = pending.entry;
+    if (pendingEntry) {
+      // The creation already cached its finder but the pending record is still
+      // visible: count this late joiner synchronously as a lease and refresh the
+      // LRU position the join just used.
+      pendingEntry.inUse += 1;
+      if (finderCache.get(root) === pendingEntry) {
+        finderCache.delete(root);
+        finderCache.set(root, pendingEntry);
+      }
+      return Promise.resolve({ ok: true, entry: pendingEntry });
+    }
+    pending.waiters += 1;
+    return pending.promise;
+  }
   const generation = cacheGeneration;
-  const creation: Promise<FffAcquireResult> = createFinder(root, generation, waitForReadyMs).finally(
-    () => {
-      if (pendingCreations.get(root) === creation) pendingCreations.delete(root);
-    },
-  );
-  pendingCreations.set(root, creation);
+  const writeEpoch = rootWriteEpoch.get(root) ?? 0;
+  const creation = createFinder(root, generation, writeEpoch, waitForReadyMs);
+  const record: PendingCreation = { waiters: 1, promise: creation };
+  pendingCreations.set(root, record);
+  const clearRecord = (): void => {
+    if (pendingCreations.get(root) === record) pendingCreations.delete(root);
+  };
+  void creation.then(clearRecord, clearRecord);
   return creation;
+}
+
+/**
+ * Runs `fn` while holding a scoped lease on the cached `FileFinder` for
+ * `rootDir`. Exactly one reference is held for the callback's duration: LRU
+ * eviction and cache teardown retire the finder instead of destroying it
+ * synchronously, and the final release performs the deferred destroy.
+ *
+ * `ok: false` means the caller must fall back to the `auto` engine (dirty write
+ * window, missing SDK, create/readiness failure, or a cache-reset race); the
+ * error string is the diagnostic reason.
+ */
+export async function withFffFinder<T>(
+  rootDir: string,
+  waitForReadyMs: number,
+  fn: (finder: FffFinder, ctx: FffFinderLeaseContext) => Promise<T> | T,
+): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+  const root = normalizeFffRoot(rootDir);
+  const dirtyUntil = dirtyRoots.get(root);
+  if (dirtyUntil !== undefined) {
+    if (Date.now() < dirtyUntil) return { ok: false, error: dirtyReason(root) };
+    // The window expired: the next finder indexes the post-write files.
+    dirtyRoots.delete(root);
+  }
+  const acquired = await acquireLease(root, waitForReadyMs);
+  if (!acquired.ok) return { ok: false, error: acquired.error };
+  const entry = acquired.entry;
+  try {
+    // Snapshot at hand-out time: a scan still running means the native pages may
+    // be incomplete even though the content index reported ready.
+    const scanCompleted = !scanInProgress(entry.finder);
+    const value = await fn(entry.finder, { root, scanCompleted });
+    return { ok: true, value };
+  } finally {
+    releaseLease(entry);
+  }
 }
 
 /**
@@ -254,8 +434,9 @@ async function awaitIndexReady(
 async function createFinder(
   root: string,
   generation: number,
+  writeEpoch: number,
   waitForReadyMs: number,
-): Promise<FffAcquireResult> {
+): Promise<FffLeaseAcquisition> {
   const specifier = resolveFffModuleSpecifier();
   let sdk: FffSdk;
   try {
@@ -276,6 +457,12 @@ async function createFinder(
     return { ok: false, error: `fff FileFinder.create() failed for ${root}: ${created.error}` };
   }
   const finder = created.value;
+  // One realpath per root: apply_edits passes realpath'd write targets, so the
+  // dirty check must recognise a root reached through a symlink as well.
+  const realRoot = await fs.realpath(root).then(
+    (real) => normalizeFffRoot(real),
+    () => null,
+  );
   const readyTimeoutMs = Math.max(1, Math.min(INDEX_READY_TIMEOUT_MS, waitForReadyMs));
   const readiness = await awaitIndexReady(finder, readyTimeoutMs);
   if (generation !== cacheGeneration) {
@@ -291,22 +478,97 @@ async function createFinder(
     destroyFinder(finder);
     return { ok: false, error: `fff index did not become ready for ${root} within ${readyTimeoutMs}ms` };
   }
+  if ((rootWriteEpoch.get(root) ?? 0) !== writeEpoch) {
+    // A write landed under this root while the index was warming up: the finder
+    // may hold the pre-write index, so never cache it.
+    destroyFinder(finder);
+    return { ok: false, error: dirtyReason(root) };
+  }
+  const pending = pendingCreations.get(root);
+  // Count every registered waiter up front: they hold a reference before their
+  // microtask resumes, so an immediate eviction cannot destroy this finder.
+  const waiters = pending?.waiters ?? 1;
   evictLeastRecentlyUsed();
-  finderCache.set(root, { root, finder });
-  return { ok: true, finder, root, scanCompleted: true };
+  const entry: FinderEntry = { root, realRoot, finder, inUse: waiters, retired: false };
+  finderCache.set(root, entry);
+  if (pending) pending.entry = entry;
+  return { ok: true, entry };
 }
 
 /**
- * Synchronously destroy every cached fff finder (MCP signal/stdout/failsafe
- * funnels call this right before `process.exit`). Creations that are still
- * in flight destroy their finder when they finish instead of re-entering the
- * cache.
+ * Marks every cached/pending fff root that contains one of the written paths as
+ * dirty: its finder is retired immediately (destroyed once its last lease ends)
+ * and queries fall back to `auto` until `dirtyMs` elapses. The next acquisition
+ * after the window creates a fresh finder, which indexes the post-write files —
+ * invalidation never rebuilds or rescans eagerly.
+ */
+export function invalidateFffRootsForPaths(
+  absPaths: readonly string[],
+  dirtyMs: number = FFF_WRITE_DIRTY_MS,
+): void {
+  if (absPaths.length === 0) return;
+  const targets = absPaths.map((absPath) => normalizeFffRoot(absPath));
+  const isUnderAnyTarget = (root: string, realRoot: string | null): boolean =>
+    targets.some(
+      (target) =>
+        isPathUnderRoot(target, root) ||
+        (realRoot !== null && isPathUnderRoot(target, realRoot)),
+    );
+  const hits: string[] = [];
+  for (const [root, entry] of finderCache) {
+    if (isUnderAnyTarget(root, entry.realRoot)) hits.push(root);
+  }
+  for (const root of pendingCreations.keys()) {
+    if (!hits.includes(root) && isUnderAnyTarget(root, null)) hits.push(root);
+  }
+  if (hits.length === 0) return;
+  const expiresAt = Date.now() + Math.max(0, dirtyMs);
+  for (const root of hits) {
+    rootWriteEpoch.set(root, (rootWriteEpoch.get(root) ?? 0) + 1);
+    dirtyRoots.set(root, expiresAt);
+    const entry = finderCache.get(root);
+    if (entry) retireEntry(root, entry);
+  }
+}
+
+/**
+ * Retires every cached fff finder and clears the dirty/epoch state. Idle finders
+ * are destroyed synchronously; leased ones when their final lease releases.
+ * Creations in flight fail their generation check instead of re-entering the
+ * cache. Never closes the native library — see `shutdownFffFinders`.
  */
 export function destroyAllFffFinders(): void {
   cacheGeneration += 1;
-  for (const entry of finderCache.values()) {
-    destroyFinder(entry.finder);
+  for (const [root, entry] of finderCache) {
+    retireEntry(root, entry);
   }
-  finderCache.clear();
   pendingCreations.clear();
+  dirtyRoots.clear();
+  rootWriteEpoch.clear();
+}
+
+/** Test-only: deterministic reset of the one-shot flag, cache, leases and dirty windows. */
+export function resetFffStateForTests(): void {
+  destroyAllFffFinders();
+  oneShotCliDisabled = false;
+}
+
+/**
+ * MCP exit funnel: retires all finders and closes the native library only when
+ * nothing is leased or being created. Closing while a query still runs would
+ * release memory the native finder is using, so those processes let the OS
+ * reclaim it on exit instead.
+ */
+export function shutdownFffFinders(): void {
+  const creationsInFlight = pendingCreations.size;
+  destroyAllFffFinders();
+  if (retiring.size > 0 || creationsInFlight > 0) return;
+  for (const close of loadedCloseFunctions) {
+    try {
+      close();
+    } catch {
+      // Best effort: a failing native close must not block process exit.
+    }
+  }
+  loadedCloseFunctions.clear();
 }
