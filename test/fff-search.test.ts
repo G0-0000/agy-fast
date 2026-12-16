@@ -1668,6 +1668,57 @@ describe("fff search engine", () => {
     }
   });
 
+  it("rejects an in-flight creation whose symlinked root was written during warmup", async () => {
+    // The fff root is reached through a symlink while apply_edits passes realpath'd
+    // write targets: the pending record must already know the realpath spelling.
+    const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), "agy-fast-fff-symlink-"));
+    const realDir = path.join(sandbox, "real-root");
+    const linkDir = path.join(sandbox, "link-root");
+    await fs.mkdir(path.join(realDir, "src"), { recursive: true });
+    // Windows needs a junction (and may still require privilege); elsewhere a dir
+    // symlink. Without either, the non-symlink warmup case above covers the path.
+    let linked = false;
+    try {
+      try {
+        await fs.symlink(realDir, linkDir, process.platform === "win32" ? "junction" : "dir");
+        linked = true;
+      } catch (err) {
+        if (process.platform !== "win32") throw err;
+      }
+      if (!linked) return;
+      // apply_edits canonicalizes write targets, so the write arrives realpath'd.
+      const realTarget = path.join(await fs.realpath(realDir), "src", "app.ts");
+      resetFakeState();
+      enableFff();
+      process.env.AGY_FAST_FFF_FAKE = "ready-gate";
+      fakeState.gateTarget = 2; // hold the single creation at the readiness gate
+      let ran = false;
+      const pending = withFffFinder(linkDir, 5000, () => {
+        ran = true;
+        return "unreachable";
+      });
+      // The pending root is registered under the link spelling, synchronously.
+      invalidateFffRootsForPaths([realTarget], 500);
+      await waitForCondition("the readiness gate", () => fakeState.gate !== null);
+      fakeState.gate!.resolve({ ok: true, value: true });
+      const res = await pending;
+      expectLeaseError(res, /is refreshing after a recent write; using auto/);
+      assert.equal(ran, false);
+      assert.equal(fakeState.created.length, 1);
+      assert.deepEqual(
+        fakeState.destroyed,
+        [fakeState.created[0]!.id],
+        "the pre-write warmup finder of the symlinked root is destroyed instead of cached",
+      );
+      const during = await withFffFinder(linkDir, 5000, () => "unreachable");
+      expectLeaseError(during, /is refreshing after a recent write; using auto/);
+      assert.equal(fakeState.created.length, 1, "no rebuild inside the dirty window");
+    } finally {
+      delete process.env.AGY_FAST_FFF_FAKE;
+      await fs.rm(sandbox, { recursive: true, force: true });
+    }
+  });
+
   it("loads the fff SDK from a file: URL", async () => {
     resetFakeState();
     const res = await leaseWithModule(pathToFileURL(fakeModulePath).href);

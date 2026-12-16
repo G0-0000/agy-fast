@@ -1,4 +1,4 @@
-import { existsSync, promises as fs } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -248,6 +248,11 @@ interface FinderEntry {
 interface PendingCreation {
   waiters: number;
   promise: Promise<FffLeaseAcquisition>;
+  /**
+   * Realpath spelling of the root, resolved when the record was registered, so a
+   * write during the warmup window matches even before the finder exists.
+   */
+  realRoot: string | null;
   /** Set synchronously when the finder is cached, before the promise resolves. */
   entry?: FinderEntry;
 }
@@ -272,6 +277,21 @@ export function normalizeFffRoot(rootDir: string): string {
   // Windows paths are case-insensitive: one spelling per root keeps the LRU and
   // the dirty bookkeeping from splitting one directory into several entries.
   return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+/**
+ * Resolves the realpath spelling of a root synchronously, at registration time.
+ * The SDK's async `realpath` was too late: writes landing during the warmup
+ * window must find the pending root through its realpath spelling as well.
+ * `null` means the root itself cannot be resolved (write targets then only match
+ * the caller's spelling, which is the pre-existing behaviour for such roots).
+ */
+function resolveRealRootSync(root: string): string | null {
+  try {
+    return normalizeFffRoot(realpathSync(root));
+  } catch {
+    return null;
+  }
 }
 
 function destroyFinder(finder: FffFinder): void {
@@ -364,8 +384,11 @@ function acquireLease(root: string, waitForReadyMs: number): Promise<FffLeaseAcq
   }
   const generation = cacheGeneration;
   const writeEpoch = rootWriteEpoch.get(root) ?? 0;
-  const creation = createFinder(root, generation, writeEpoch, waitForReadyMs);
-  const record: PendingCreation = { waiters: 1, promise: creation };
+  // Resolved before the record is registered: every waiter coalesced onto this
+  // record reuses this value, and invalidation sees it immediately.
+  const realRoot = resolveRealRootSync(root);
+  const creation = createFinder(root, generation, writeEpoch, waitForReadyMs, realRoot);
+  const record: PendingCreation = { waiters: 1, promise: creation, realRoot };
   pendingCreations.set(root, record);
   const clearRecord = (): void => {
     if (pendingCreations.get(root) === record) pendingCreations.delete(root);
@@ -436,6 +459,9 @@ async function createFinder(
   generation: number,
   writeEpoch: number,
   waitForReadyMs: number,
+  // One realpath per root, already resolved at registration time: apply_edits
+  // passes realpath'd write targets, so the dirty check must know both spellings.
+  realRoot: string | null,
 ): Promise<FffLeaseAcquisition> {
   const specifier = resolveFffModuleSpecifier();
   let sdk: FffSdk;
@@ -457,12 +483,6 @@ async function createFinder(
     return { ok: false, error: `fff FileFinder.create() failed for ${root}: ${created.error}` };
   }
   const finder = created.value;
-  // One realpath per root: apply_edits passes realpath'd write targets, so the
-  // dirty check must recognise a root reached through a symlink as well.
-  const realRoot = await fs.realpath(root).then(
-    (real) => normalizeFffRoot(real),
-    () => null,
-  );
   const readyTimeoutMs = Math.max(1, Math.min(INDEX_READY_TIMEOUT_MS, waitForReadyMs));
   const readiness = await awaitIndexReady(finder, readyTimeoutMs);
   if (generation !== cacheGeneration) {
@@ -501,6 +521,10 @@ async function createFinder(
  * and queries fall back to `auto` until `dirtyMs` elapses. The next acquisition
  * after the window creates a fresh finder, which indexes the post-write files —
  * invalidation never rebuilds or rescans eagerly.
+ *
+ * `absPaths` are expected in realpath spelling: `apply_edits` canonicalizes write
+ * targets with `fs.realpath` before calling this, so a root reached through a
+ * symlink still matches through its stored realpath.
  */
 export function invalidateFffRootsForPaths(
   absPaths: readonly string[],
@@ -518,8 +542,8 @@ export function invalidateFffRootsForPaths(
   for (const [root, entry] of finderCache) {
     if (isUnderAnyTarget(root, entry.realRoot)) hits.push(root);
   }
-  for (const root of pendingCreations.keys()) {
-    if (!hits.includes(root) && isUnderAnyTarget(root, null)) hits.push(root);
+  for (const [root, record] of pendingCreations) {
+    if (!hits.includes(root) && isUnderAnyTarget(root, record.realRoot)) hits.push(root);
   }
   if (hits.length === 0) return;
   const expiresAt = Date.now() + Math.max(0, dirtyMs);
